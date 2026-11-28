@@ -286,6 +286,53 @@ fn parse_axiom(ctx: &Ctx, base: NodeBase, fields: &[(String, String)]) -> Result
         .rev()
         .find(|(k, _)| k == "falsify")
         .and_then(|(_, v)| parse_expr_ok(ctx, v));
+    /* AN `M.` BLOCK WITH A PROOF IS A DERIVED PREMISE, NOT AN ADMITTED ONE.
+     *
+     * `M.BT.0.1` with only `Stmt:`/`DOI:` is an import the corpus relies on and does not
+     * rederive — an admitted premise. `M.BT.0.1` with a `Proof:` field is the SAME import
+     * whose derivation the corpus actually carries: it derives the premise from the axioms
+     * and the earlier strata, so it is a verified theorem, not an assumption. The presence
+     * of the proof is the deciding factor — a corpus that adds `Proof:` to an `M.` block
+     * upgrades it from admitted to derived without touching the header. */
+    let mut proof_fields: Vec<String> = Vec::new();
+    let mut in_proof = false;
+    for (k, v) in fields {
+        if k == "proof" {
+            in_proof = true;
+        } else if in_proof && k.is_empty() {
+            proof_fields.push(v.clone());
+        }
+    }
+    let proof = parse_proof_steps(ctx, &proof_fields)?;
+    if !proof.is_empty() {
+        // A derived premise is a THEOREM: statement = its single statement, proof = the
+        // derivation. It verifies like any other theorem. `req` (its dependencies) comes from
+        // the citations its proof makes, exactly as `parse_theorem` builds them.
+        let statement = statements.remove(0);
+        let mut req: Vec<u32> = Vec::new();
+        for step in &proof {
+            let ProofStep::Chain { rows } = step else { continue };
+            for row in rows {
+                let ChainJust::Rewrite { refs } = &row.just else { continue };
+                for rf in refs {
+                    let id = match rf.name {
+                        CiteName::AxiomLine { node, .. } => node,
+                        CiteName::TheoremId { n: id, .. } | CiteName::DefId { n: id, .. } => id,
+                        CiteName::Local(_) => 0,
+                    };
+                    if id != 0 && !req.contains(&id) {
+                        req.push(id);
+                    }
+                }
+            }
+        }
+        return Ok(Node::Theorem(Theorem {
+            base: NodeBase { req, ..base },
+            statement,
+            proof,
+            tag: PhysOrMath::Math,
+        }));
+    }
     Ok(Node::Axiom(Axiom {
         base,
         statements,

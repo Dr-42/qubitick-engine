@@ -113,3 +113,56 @@ fn an_m_premise_block_is_an_admitted_axiom_with_its_stmt_and_doi() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn an_m_block_with_a_proof_upgrades_from_premise_to_derived_theorem() {
+    let dir = corpus("mproof");
+    // A declared connective so the proof's `\land` has a home.
+    wit(
+        &dir,
+        "Era0/Strata0/Definitions/D_BT_0_0_Land.qbit",
+        "D.BT.0.0. Land\na \\land b\nSema:\na \\land b := a\nRole: connective\n",
+    );
+    // The SAME premise, once WITHOUT a proof (admitted) and once WITH (derived).
+    wit(
+        &dir,
+        "Era0/Strata0/Definitions/M_BT_0_1_PA.qbit",
+        "M.BT.0.1 [\\mathrm{PA}]\nStmt: \\forall a b : \\tau, a \\land b = b \\land a\nDOI: 10.1017/cbo9781139237314\n",
+    );
+    wit(
+        &dir,
+        "Era0/Strata0/Definitions/M_BT_0_2_HYP.qbit",
+        "M.BT.0.2 [\\mathrm{HYP}]\nStmt: \\forall a b : \\tau, a \\land b = b \\land a\nProof:\na \\land b\n  = b \\land a  [A.1]\nDOI: 10.0000/hyp\n",
+    );
+    std::fs::create_dir_all(dir.join("Era0/Strata0/Axioms")).unwrap();
+    std::fs::create_dir_all(dir.join("Era0/Strata0/Definitions")).unwrap();
+    std::fs::write(
+        dir.join("Era0/Strata0/Axioms/A1.qbit"),
+        "A.1\n\\forall a b : \\tau, a \\land b = b \\land a\n",
+    )
+    .unwrap();
+
+    let mut db = qubitick_db::open_in_memory().unwrap();
+    qubitick_build::ingest_corpus(&mut db, &dir).unwrap();
+    let ctx = qubitick_ctx::build_ctx(&db, "Era0/Strata0").unwrap();
+
+    // WITHOUT a proof -> an ADMITTED premise (Axiom).
+    let no_proof = std::fs::read_to_string(dir.join("Era0/Strata0/Definitions/M_BT_0_1_PA.qbit")).unwrap();
+    let parsed = qubitick_parse::parse_content(&ctx, &no_proof).unwrap();
+    assert!(
+        matches!(parsed[0], qubitick_model::Node::Axiom(_)),
+        "an M block with no Proof stays an admitted premise: {:?}",
+        parsed[0]
+    );
+
+    // WITH a proof -> a DERIVED premise (Theorem).
+    let with_proof = std::fs::read_to_string(dir.join("Era0/Strata0/Definitions/M_BT_0_2_HYP.qbit")).unwrap();
+    let parsed = qubitick_parse::parse_content(&ctx, &with_proof).unwrap();
+    let qubitick_model::Node::Theorem(t) = &parsed[0] else {
+        panic!("an M block with a Proof must be a derived theorem: {:?}", parsed[0]);
+    };
+    assert!(
+        !t.proof.is_empty(),
+        "and its derivation is the proof it carries"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
