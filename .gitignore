@@ -57,3 +57,5 @@ web-settings.json
 
 # the compiled charter a build writes beside Canon.qbit (the templates are source, canon.bit is output)
 canon.bit
+__pycache__/
+*.pyc

@@ -322,9 +322,25 @@ fn parse_binder(
 ) -> Result<(StructExpr, usize), Diagnostic> {
     let mut pos = pos + 1; // consume the quantifier token
     let mut vars: Vec<String> = Vec::new();
-    while let Some(Token::Var(v, _)) = tokens.get(pos) {
-        vars.push(v.clone());
-        pos += 1;
+    while let Some(tok) = tokens.get(pos) {
+        match tok {
+            Token::Var(v, _) => {
+                vars.push(v.clone());
+                pos += 1;
+            }
+            // The corpus quantifies over its OWN glyphs too: `\forall \Pi \in
+            // \mathfrak{H}(\mathcal{H}_{pq})`, `\forall \mathcal{Q} : ...`. A
+            // declared symbol is a fine bound variable — its tex is the name.
+            Token::Symbol(id, _) => {
+                let tex = ctx
+                    .by_id(*id as i64)
+                    .map(|r| r.tex.clone())
+                    .unwrap_or_else(|| format!("#{id}"));
+                vars.push(tex);
+                pos += 1;
+            }
+            _ => break,
+        }
     }
     if vars.is_empty() {
         return Err(synth_diag(

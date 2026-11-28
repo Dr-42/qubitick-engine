@@ -360,13 +360,21 @@ pub fn ingest_corpus(conn: &mut Connection, project_root: &Path) -> Result<Inges
             Ok(nodes) => nodes,
             Err(e) => {
                 // THE FILE IS REFUSED, NOT THE CORPUS. `report.refused` carries the
-                // sentence, and the build reports it against this file.
+                // sentence, and the build reports it against this file. The entry is
+                // STILL built (kind/name/number read from the header text): its
+                // symbols were scanned by text, and the context-ful passes RE-TRY the
+                // parse — a Sema that names a glyph declared later in the walk
+                // (`\Omega_N(\beta) = |\mathcal{C}_N(\beta)|` with `\mathcal{C}_N` in
+                // the previous file) reads only once that glyph is registered.
+                // Reading a file must not depend on ledger order.
                 refused.push((path.display().to_string(), format!("{e:#}")));
+                push_deferred_entry(&mut entries, path.clone(), &src);
                 continue;
             }
         };
         let Some(node) = nodes.first() else {
             refused.push((path.display().to_string(), "empty parse result".to_string()));
+            push_deferred_entry(&mut entries, path.clone(), &src);
             continue;
         };
         let glyph = match node {
@@ -604,7 +612,13 @@ pub fn ingest_corpus(conn: &mut Connection, project_root: &Path) -> Result<Inges
                 let (ctx, _h) = &entry_ctxs[i];
                 let src = std::fs::read_to_string(&e.path)?;
                 qubitick_parse::tolerate_prose(true);
-                let nodes = qubitick_parse::parse_content(ctx, &src)?;
+                let nodes = match qubitick_parse::parse_content(ctx, &src) {
+                    Ok(n) => n,
+                    // A Phase-A refusal is RE-TRIED here, with the full context; a file
+                    // that still will not parse stays a refusal (recorded there). A
+                    // context-less failure is not this pass's business either way.
+                    Err(_) => continue,
+                };
                 qubitick_parse::tolerate_prose(false);
                 if let Some(Node::Definition(d)) = nodes.first() {
                     persist_definition_metadata(&tx, ctx, &src, d, &precedence)?;
@@ -632,7 +646,13 @@ pub fn ingest_corpus(conn: &mut Connection, project_root: &Path) -> Result<Inges
             let (ctx, _h) = &entry_ctxs[i];
             let src = std::fs::read_to_string(&e.path)?;
             qubitick_parse::tolerate_prose(true);
-            let nodes = qubitick_parse::parse_content(ctx, &src)?;
+            let nodes = match qubitick_parse::parse_content(ctx, &src) {
+                    Ok(n) => n,
+                    // A Phase-A refusal is RE-TRIED here, with the full context; a file
+                    // that still will not parse stays a refusal (recorded there). A
+                    // context-less failure is not this pass's business either way.
+                    Err(_) => continue,
+                };
             qubitick_parse::tolerate_prose(false);
             let Some(Node::Definition(d)) = nodes.first() else {
                 continue;
@@ -672,7 +692,13 @@ pub fn ingest_corpus(conn: &mut Connection, project_root: &Path) -> Result<Inges
             let (ctx, _h) = &entry_ctxs[i];
             let src = std::fs::read_to_string(&e.path)?;
             qubitick_parse::tolerate_prose(true);
-            let nodes = qubitick_parse::parse_content(ctx, &src)?;
+            let nodes = match qubitick_parse::parse_content(ctx, &src) {
+                    Ok(n) => n,
+                    // A Phase-A refusal is RE-TRIED here, with the full context; a file
+                    // that still will not parse stays a refusal (recorded there). A
+                    // context-less failure is not this pass's business either way.
+                    Err(_) => continue,
+                };
             qubitick_parse::tolerate_prose(false);
             let Some(Node::Definition(d)) = nodes.first() else {
                 continue;
@@ -704,9 +730,12 @@ pub fn ingest_corpus(conn: &mut Connection, project_root: &Path) -> Result<Inges
     entry_ctxs = rebuild_entry_ctxs(conn, &entries, project_root)?;
 
 
+    // A Phase-A refusal that the context-ful passes still cannot read never
+    // joins the ledger: it keeps its refusal sentence and counts as no node.
+    let refused = recheck_refusals(conn, project_root, refused)?;
     let mut report = IngestReport {
         files: entries.len(),
-        nodes: entries.len(),
+        nodes: entries.len() - refused.len(),
         symbols: syms.len(),
         statements: 0,
         req_edges: 0,
@@ -725,9 +754,18 @@ pub fn ingest_corpus(conn: &mut Connection, project_root: &Path) -> Result<Inges
         // (`qubitick_parse::row_refusal`) instead of stopping the corpus at the door —
         // a project the editor cannot even open is a project nobody can fix.
         qubitick_parse::tolerate_prose(true);
-        let nodes = qubitick_parse::parse_content(ctx, &src)?;
+        let nodes = match qubitick_parse::parse_content(ctx, &src) {
+                    Ok(n) => n,
+                    // A Phase-A refusal is RE-TRIED here, with the full context; a file
+                    // that still will not parse stays a refusal (recorded there). A
+                    // context-less failure is not this pass's business either way.
+                    Err(_) => continue,
+                };
         qubitick_parse::tolerate_prose(false);
-        match &nodes[0] {
+        let Some(node) = nodes.first() else {
+            continue;
+        };
+        match node {
             Node::Axiom(a) => {
                 for (line, stmt) in a.statements.iter().enumerate() {
                     let eid = write_expr(&tx, stmt, node_id, None, None, &h)?;
@@ -1088,6 +1126,99 @@ fn authored_of(src: &str) -> (Option<u32>, String) {
     } else {
         (None, String::new())
     }
+}
+
+
+/// A file the empty-context pass could not read still takes its place in the
+/// ledger: its name, number, glyph and words all come from TEXT, so its symbol
+/// claims stand and the context-ful passes re-try its parse.
+fn push_deferred_entry(entries: &mut Vec<Entry>, path: PathBuf, src: &str) {
+    let kind = kind_from_id(src).unwrap_or(qubitick_model::NodeKind::Theorem);
+    let glyph = if kind == qubitick_model::NodeKind::Definition {
+        // the kind a parsed definition claims by default (DBlockIR default)
+        Some((first_glyph_line(src), "notation".to_string()))
+    } else {
+        None
+    };
+    entries.push(Entry {
+        path,
+        kind,
+        name: name_from_id(src),
+        authored: authored_of(src).0,
+        division: authored_of(src).1,
+        glyph,
+        words: content_words(src),
+    });
+}
+
+/// The kind letter of a node's id (`D.BT.0.1` → Definition), read from the
+/// header text so a file the empty-context pass could not parse still takes its
+/// place in the ledger, its name and its number. `M.` is a derived premise: a
+/// theorem when it carries a proof — the guess is Theorem, and the context-ful
+/// re-parse states the truth.
+/// Phase-A refusals were recorded against the EMPTY context; the context-ful
+/// passes have since re-read every entry (a Sema naming a glyph declared later
+/// in the walk reads once that glyph is registered). Re-try the refusals with
+/// their scope's context and keep only the ones that still will not parse.
+fn recheck_refusals(
+    conn: &mut Connection,
+    project_root: &Path,
+    refused: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    if refused.is_empty() {
+        return Ok(refused);
+    }
+    let mut still: Vec<(String, String)> = Vec::new();
+    for (path, _) in refused {
+        let (er, st) = era_strata_of(project_root, Path::new(&path));
+        let scope = format!("{er}/Strata{st}");
+        let ctx = qubitick_ctx::build_ctx(conn, &scope)?;
+        let src = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {path}"))?;
+        qubitick_parse::tolerate_prose(false);
+        match qubitick_parse::parse_content(&ctx, &src) {
+            Ok(_) => {}
+            Err(e) => still.push((path, format!("{e:#}"))),
+        }
+    }
+    Ok(still)
+}
+
+/// The kind letter of a node's id (`D.BT.0.1` → Definition), read from the
+/// header text so a file the empty-context pass could not parse still takes its
+/// place in the ledger, its name and its number. `M.` is a derived premise: a
+/// theorem when it carries a proof — the guess is Theorem, and the context-ful
+/// re-parse states the truth.
+fn kind_from_id(src: &str) -> Option<qubitick_model::NodeKind> {
+    let header = src.lines().find(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('%') && !t.starts_with('#') && !t.starts_with("//")
+    })?;
+    let id_part = header.trim().split_whitespace().next()?;
+    Some(match id_part.chars().next()? {
+        'A' => qubitick_model::NodeKind::Axiom,
+        'D' => qubitick_model::NodeKind::Definition,
+        'T' | 'M' => qubitick_model::NodeKind::Theorem,
+        'S' => qubitick_model::NodeKind::Calibration,
+        'F' => qubitick_model::NodeKind::Census,
+        _ => return None,
+    })
+}
+
+/// The name a node's header carries (`D.BT.0.5. +` → `+`), read from text: the
+/// context-less pass may not have parsed the file, but its claims still stand.
+fn name_from_id(src: &str) -> String {
+    let header = src.lines().find(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('%') && !t.starts_with('#') && !t.starts_with("//")
+    });
+    header
+        .map(|l| {
+            let mut it = l.trim().split_whitespace();
+            let _id = it.next();
+            it.next().unwrap_or("").trim_matches('.').to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// Derive the node `(era, strata)` from a file's path under the project root,

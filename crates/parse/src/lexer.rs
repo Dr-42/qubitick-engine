@@ -312,7 +312,15 @@ pub fn lex(src: &str, ctx: &Ctx) -> Result<Vec<Token>, LexError> {
                 i += 1;
             }
             b'|' => {
-                tokens.push(Token::Bar(Span::new(i, i + 1)));
+                // A corpus that declares the bar (`|\cdot|` as a collector, the
+                // corpus's own word) reads `|x|` as that operator applied to `x`
+                // and closed by its mate; a corpus that never declares it gets the
+                // structural Bar token. Registered wins.
+                if let Some(row) = ctx.by_tex("|").and_then(|rows| rows.first()) {
+                    tokens.push(Token::Symbol(row.id as u32, Span::new(i, i + 1)));
+                } else {
+                    tokens.push(Token::Bar(Span::new(i, i + 1)));
+                }
                 i += 1;
             }
             b'=' => {
@@ -437,6 +445,12 @@ pub fn lex(src: &str, ctx: &Ctx) -> Result<Vec<Token>, LexError> {
                     _ => None,
                 };
                 if let Some(kind) = kind {
+                    // `\exists!` — unique existence — is the same binder with a `!`
+                    // suffix; the corpus writes it `\exists!\, g : τ → X`. Consume
+                    // the `!` so it does not surface as a stray punctuation token.
+                    if i < n && bytes[i] == b'!' {
+                        i += 1;
+                    }
                     let span = Span::new(start, i);
                     tokens.push(match kind {
                         Quant::Forall => Token::Forall(span),
@@ -474,28 +488,54 @@ pub fn lex(src: &str, ctx: &Ctx) -> Result<Vec<Token>, LexError> {
                     continue;
                 }
                 // Hygiene (Document 3 §2.1 / SurfaceFormat §5): a bare identifier
-                // in a math expression is either a single lowercase metavariable
-                // (x, a, k, …), a type/Prop sort, or — if longer — an error. No
-                // English-word atoms (ih, begin, conclusion, rev, rfl, refl, …).
-                // A bare numeric literal (`0`, `1`) is a symbol, not a metavariable.
+                // in a math expression is either a single-letter metavariable
+                // (x, a, k, X, t_x, g_1, …), a type/Prop sort, or — if longer — an
+                // error. No English-word atoms (ih, begin, conclusion, rev, rfl,
+                // refl, …). A bare numeric literal (`0`, `1`) is a symbol, not a
+                // metavariable.
+                //
+                // The corpus's dialect gives metavariables and defined names
+                // `_`/`^` mods (`t_x`, `g_1`) and spells its own glyphs as bare
+                // letters with mods (`D_\tau`, `C_{\mathfrak q}`). The mods are
+                // absorbed into the word so a DECLARED tex matches as a whole and
+                // a single letter stays a metavariable either way.
                 if !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) {
                     resolve_symbol(&mut tokens, &word, start, i, ctx)?;
                     continue;
                 }
                 // A bare identifier that names a DECLARED symbol (e.g. the canon's
-                // swap/grading/Haar operators `S`, `T`, `U`) resolves to that symbol,
-                // not a metavariable. Undeclared single lowercase letters stay vars.
+                // swap/grading/Haar operators `S`, `T`, `U`) resolves to that symbol
+                // — WITHOUT absorbing any `_`/`^` that follow: the mods stay
+                // structural tokens, so `T_{jk}` is the symbol `T` with a subscript
+                // mod, not a one-piece name.
                 if let Some(rows) = ctx.by_tex(&word)
                     && let Some(r) = rows.first()
                 {
                     tokens.push(Token::Symbol(r.id as u32, Span::new(start, i)));
                     continue;
                 }
+                // Unregistered, modded: the corpus's dialect names `t_x`, `g_1`,
+                // `D_\tau` — DEFINED names with `_`/`^` attached. Absorb the mods
+                // into one metavariable tex, so a declared full tex can also match
+                // (`by_tex` fallback, like the command path).
+                let mut tex = word.clone();
+                let after_word = i;
+                absorb_mods(&mut tex, bytes, &mut i, n);
+                if let Some(rows) = ctx.by_tex(&tex)
+                    && let Some(r) = rows.first()
+                {
+                    tokens.push(Token::Symbol(r.id as u32, Span::new(start, i)));
+                    continue;
+                }
                 let is_metavar =
-                    word.len() == 1 && word.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+                    word.len() == 1 && word.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
                 if is_metavar || word == "Type" || word == "Prop" {
-                    tokens.push(Token::Var(word, Span::new(start, i)));
+                    tokens.push(Token::Var(tex, Span::new(start, i)));
                 } else {
+                    // no mods to rewind for a plain identifier
+                    if i != after_word {
+                        i = after_word;
+                    }
                     return Err(LexError {
                         span: Span::new(start, i),
                         message: format!(
@@ -644,6 +684,38 @@ fn resolve_symbol(
     if let Some(row) = ctx.by_tex(tex).and_then(|rows| rows.first()) {
         tokens.push(Token::Symbol(row.id as u32, Span::new(start, end)));
         return Ok(());
+    }
+    // A MODDED USE OF A DECLARED GLYPH: the corpus writes `\Delta_{m-1}`, `\mathbb{Q}_{\ge 0}`,
+    // `\Phi_0` — a declared base with an index/subscript attached. The full tex is not
+    // registered, but its base glyph is, and the corpus means that glyph: strip one
+    // trailing `_`/`^` mod at a time and resolve what remains.
+    let mut base = tex;
+    while let Some(mod_at) = base.rfind(['_', '^']) {
+        let (head, tail) = base.split_at(mod_at);
+        if head.is_empty() || !tail.starts_with(['_', '^']) {
+            break;
+        }
+        // only strip when the mod is a balanced trailing group or single char
+        let rest = &tail[1..];
+        let stripped = if rest.starts_with('{') {
+            let close = rest.find('}');
+            match close {
+                Some(c) if c + 1 == rest.len() => Some(head),
+                _ => None, // unbalanced or more content after — not a clean mod
+            }
+        } else if rest.len() == 1 {
+            Some(head)
+        } else {
+            None
+        };
+        match stripped {
+            Some(h) => base = h,
+            None => break,
+        }
+        if let Some(row) = ctx.by_tex(base).and_then(|rows| rows.first()) {
+            tokens.push(Token::Symbol(row.id as u32, Span::new(start, end)));
+            return Ok(());
+        }
     }
     // Unknown command. In a real corpus this is a lex error; here we surface it.
     Err(LexError {

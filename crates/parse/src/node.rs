@@ -1456,7 +1456,9 @@ fn cite_to_enum(name: &str) -> CiteName {
     if name.starts_with('A') || name.starts_with('←') {
         let (node, line) = parse_axiom_line(name);
         CiteName::AxiomLine { node, line }
-    } else if name.starts_with('T') {
+    } else if name.starts_with('T') || name.starts_with('M') {
+        // `M.BT.0.1` cites an M block — the imported premise, itself a derived theorem now.
+        // Its tier keeps the `M.` letter (`M.BT.0`), so it never merges with `T.BT.0.1`.
         let (tier, n) = split_tier(name);
         CiteName::TheoremId { tier, n }
     } else if name.starts_with('D') {
@@ -1476,16 +1478,23 @@ fn cite_to_enum(name: &str) -> CiteName {
 /// this used to do) made `T.HD.14.3` number 143 and `T.HD.1.43` the same node.
 pub fn split_tier(id_text: &str) -> (String, u32) {
     let mut text = id_text.trim().trim_end_matches('.');
-    // The kind letter, and the separator after it, are not part of the tier.
-    for prefix in ["D.", "T.", "FT.", "S.", "A."] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            text = rest;
-            break;
-        }
-    }
+    // The kind letter, and the separator after it, are not part of the tier — EXCEPT `M.`,
+    // whose tier keeps its letter: `M.BT.0.1` and `T.BT.0.1` coexist in a corpus (the imported
+    // premise and the theorem of the same division number), so the M tier must not merge into
+    // the theorem tier. An M identifier's tier is `M.BT.0`, a theorem's is `BT.0`.
+    let m = text.starts_with("M.");
+    let stripped: String = ["D.", "T.", "FT.", "S.", "A.", "M."]
+        .iter()
+        .find_map(|p| text.strip_prefix(p).map(str::to_string))
+        .unwrap_or_else(|| text.to_string());
+    let text = if m {
+        format!("M.{stripped}")
+    } else {
+        stripped
+    };
     match text.rsplit_once('.') {
         Some((tier, n)) => (tier.trim().to_string(), number_of(n)),
-        None => (String::new(), number_of(text)),
+        None => (String::new(), number_of(&text)),
     }
 }
 
