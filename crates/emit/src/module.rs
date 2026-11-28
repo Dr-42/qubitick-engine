@@ -1787,6 +1787,12 @@ fn symbol_declarations(
                 .and_then(|c| ctx.by_id(c as i64))
                 .or_else(|| ctx.carrier_of_ctor(id as i64))
                 .or_else(|| ctx.by_id(id as i64))
+                // An APPLIED-use split (`\mathfrak{L}(t)` -> `R.mathfrak_L_fn`)
+                // invents an id with no DB row. Its home is the BASE glyph's
+                // home: the atom module imports the ground, whose stub class
+                // declares both names (`measured: R.mathfrak_L_fn was named with
+                // home -1 and "nothing declares it"`).
+                .or_else(|| ctx.by_id(id.wrapping_sub(FN_OFFSET) as i64))
                 .map(|r| r.home_node)
                 .unwrap_or(-1);
             /* A GLYPH THIS MODULE DECLARES IS NOT IMPORTED. `Type: \mathcal{P} -> ...`
@@ -1815,6 +1821,14 @@ fn symbol_declarations(
     declared_names.extend(declared_types.keys().cloned());
     declared_names.extend(extra_defined.iter().cloned());
     let arity: HashMap<u32, usize> = sigs.iter().map(|(k, v)| (*k, v.len)).collect();
+    if std::env::var("QB_DEBUG_SIG").is_ok() {
+        let debug_resolver = crate::resolver(ctx, fn_names);
+        let mut v: Vec<_> = sigs.iter().collect();
+        v.sort_by_key(|(k, _)| **k);
+        for (k, s) in v {
+            eprintln!("SIG id={k} len={} ty={}", s.len, s.ty(&debug_resolver));
+        }
+    }
     // Recursor defs, emitted after every ordinary axiom symbol, in DEPENDENCY
     // order: a def whose text references another pending def's NAME waits for it
     // (name-substring matching is robust to the `_fn` id splits). Self-references
@@ -2274,6 +2288,9 @@ fn visit_expr_scoped(
                         other => head_id(other).and_then(|id| env.carrier_of_head(id)),
                     })
                     .collect();
+                if std::env::var("QB_DEBUG_SIG").is_ok() && head.primary == 277 {
+                    eprintln!("APPLY neg args={:?}", args);
+                }
                 sigs.entry(head.primary)
                     .or_default()
                     .merge(args, &arg_carrier);

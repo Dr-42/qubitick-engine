@@ -460,7 +460,14 @@ pub fn load_theorem(
         if !node_visible(ctx.scope(), &header.era, header.strata) {
             continue;
         }
-        let Some(d) = division_of_filename(&header.filename) else {
+        // THE DB ROW IS THE AUTHORITY, as in `load_definition_nodes`: `authored`
+        // is the number the header wrote, so a TIERED corpus (`T.BT.0.1` with
+        // tier `BT.0`) is addressable without a filename convention. The
+        // filename fallback (`T_A_01_MulTwo` -> 1) covers a corpus whose header
+        // numbers are not in the DB — measured: a tiered `T_T_BT_0_1_...` read
+        // division 0 from the run "0" and every `[T.BT.0.1]` cite said
+        // "not in this module".
+        let Some(d) = header.authored.map(|a| a as u32).or_else(|| division_of_filename(&header.filename)) else {
             continue;
         };
         if d != division {

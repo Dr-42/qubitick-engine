@@ -1033,8 +1033,66 @@ fn collect_symbol_ids(e: &Expr, out: &mut Vec<u32>) {
 
 /// The `\command` (with an optional braced argument) that heads a surface glyph
 /// line, e.g. `\log_b(x)` → `\log`, `\mathfrak{L}(t)` → `\mathfrak{L}`.
+/// The `_`/`^` attachments of a letter-headed glyph head, byte-for-byte the
+/// lexer's `absorb_mods` (crates/parse/src/lexer.rs): braced groups verbatim,
+/// control words with one optional braced arg, bare chars. The three mirrors
+/// must agree or a declared tex never resolves.
+fn sheet_mods(tex: &mut String, b: &[u8], i: &mut usize, n: usize) {
+    while *i < n && (b[*i] == b'_' || b[*i] == b'^') {
+        tex.push(b[*i] as char);
+        *i += 1;
+        if *i < n && b[*i] == b'{' {
+            tex.push('{');
+            *i += 1;
+            let mut depth = 1usize;
+            while *i < n {
+                let c = b[*i];
+                if c == b'{' { depth += 1; }
+                else if c == b'}' {
+                    depth -= 1;
+                    if depth == 0 { tex.push('}'); *i += 1; break; }
+                }
+                tex.push(c as char);
+                *i += 1;
+            }
+        } else if *i < n && b[*i] == b'\\' {
+            tex.push('\\');
+            *i += 1;
+            while *i < n && b[*i].is_ascii_alphabetic() {
+                tex.push(b[*i] as char);
+                *i += 1;
+            }
+            if *i < n && b[*i] == b'{' {
+                tex.push('{');
+                *i += 1;
+                while *i < n && b[*i] != b'}' {
+                    tex.push(b[*i] as char);
+                    *i += 1;
+                }
+                if *i < n { tex.push('}'); *i += 1; }
+            }
+        } else if *i < n {
+            tex.push(b[*i] as char);
+            *i += 1;
+        }
+    }
+}
+
 fn first_control_word(s: &str) -> Option<String> {
     let trimmed = s.trim();
+    // Letter-headed glyph with mods: the head is the letter plus its `_`/`^`
+    // attachments as ONE tex (`D_\tau`, `C_{\mathfrak q}`), never the first
+    // `\command` that happens to sit inside the mods. Mirrors the ingest-side
+    // `head_control_word` so the parse and the claims agree byte for byte.
+    let b = trimmed.as_bytes();
+    if b.first().is_some_and(|c| c.is_ascii_alphabetic())
+        && b.get(1).is_some_and(|c| *c == b'_' || *c == b'^')
+    {
+        let mut tex = String::from(b[0] as char);
+        let mut i = 1usize;
+        sheet_mods(&mut tex, b, &mut i, b.len());
+        return Some(tex);
+    }
     match trimmed.find('\\') {
         None => {
             // No backslash: the glyph line is a bare expression. It may be:
@@ -1095,6 +1153,11 @@ fn first_control_word(s: &str) -> Option<String> {
             {
                 tex.push_str(&after[..=end + 1]);
             }
+            // SUB/SUPERSCRIPT MODS belong to the glyph (`\nu_{\mathcal R}`,
+            // `\Delta_{m-1}`): the declared tex is the command WITH its mods,
+            // the same reading the ingest-side `head_control_word` has.
+            let mut mi = word.len();
+            sheet_mods(&mut tex, rest.as_bytes(), &mut mi, rest.len());
             Some(tex)
         }
     }

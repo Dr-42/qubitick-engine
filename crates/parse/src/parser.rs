@@ -112,6 +112,25 @@ fn starts_operand(t: Option<&Token>) -> bool {
             | Some(Token::Exists(_))
     )
 }
+
+/// A token a prefix operator's operand must NOT begin with.
+///
+/// A prefix glyph (`op a`) applies to the PRIMARY that follows it; an operator
+/// token can never be that primary. Both spellings are excluded: the loose
+/// ones (`\neg a \wedge b` is `(\neg a) \wedge b`), and a DECLARED infix like
+/// `\wedge`/`\cup`/`\in` — a glyph whose own line says `a op b` is an operator
+/// and no term, so `\mathfrak{L} \wedge p` applies nothing to `\wedge`. Without
+/// this guard a 1-arity glyph (`\mathfrak{L} a`, `\neg a`) swallowed the
+/// following operator as its operand — `Apply(𝔏, [∧])` — and the mis-grouped
+/// term then let the next prefix (`\neg`) read as a binary infix.
+fn starts_operator_symbol(t: Option<&Token>, ctx: &Ctx) -> bool {
+    matches!(t, Some(Token::Symbol(id, _)) if {
+        is_logic_connective(ctx, *id)
+            || is_relation(ctx, *id)
+            || is_sym_pair_glyph(ctx, *id)
+            || ctx.by_id(*id as i64).and_then(|r| r.role.as_deref()) == Some("infix")
+    })
+}
 /// The binder a big-operator glyph carries in its own subscript.
 ///
 /// A modified operator is registered as ONE symbol, so `\bigcup_{t : \tau}` is
@@ -197,7 +216,10 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
             }
             // A prefix operator applies to the following operand without parens:
             // `\lnot a`, `^+t`.
-            if is_prefix_glyph(ctx, *id) && starts_operand(tokens.get(next)) {
+            if is_prefix_glyph(ctx, *id)
+                && starts_operand(tokens.get(next))
+                && !starts_operator_symbol(tokens.get(next), ctx)
+            {
                 let (arg, next) = parse_atom(tokens, next, ctx)?;
                 return Ok((StructExpr::Application(ac, vec![arg]), next));
             }
@@ -282,7 +304,9 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
                     Ok((StructExpr::Application(ac, args), next))
                 }
                 // prefix application: `{^+} x`
-                a if is_prefix_glyph(ctx, ac.primary) && starts_operand(tokens.get(a)) => {
+                a if is_prefix_glyph(ctx, ac.primary)
+                    && starts_operand(tokens.get(a))
+                    && !starts_operator_symbol(tokens.get(a), ctx) => {
                     let (arg, next) = parse_atom(tokens, a, ctx)?;
                     Ok((StructExpr::Application(ac, vec![arg]), next))
                 }
@@ -842,6 +866,15 @@ fn fold_infix(
             // Propositional connectives, relations (and the implication arrow,
             // handled at the `parse_flat` level) bind looser than `=`; a binary arm
             // must not swallow them here.
+            break;
+        }
+        if is_prefix_glyph(ctx, id) {
+            // A PREFIX glyph (`op a`) heads its own operand: its operand is parsed
+            // in `parse_atom`, so after a complete operand it is not a binary
+            // operator and must not fold. Before this, a mid-expression `\neg`
+            // read as a level-0 infix: `\mathcal K \Delta \mathfrak L \wedge
+            // \neg(X)` became `Apply(neg, [Δ K 𝔏, X])` — the argument that made
+            // A_A_5's completion a two-argument negation.
             break;
         }
         // An operator is one a DECLARATION states. The engine owns no vocabulary to

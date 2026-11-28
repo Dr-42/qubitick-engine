@@ -103,7 +103,7 @@ SPACE = re.compile(r"\\(?:;|,|!|:)\b|\\quad\b|\\qquad\b")
 TEXT = re.compile(r"\\text\{([^{}]*)\}")
 
 IN_BINDER = re.compile(
-    r"(\\forall|\\exists!?)\s+((?:\\[A-Za-z]+|[A-Za-z])(?:[A-Za-z'^_,{}^\\]*?))\s+\\in\s+"
+    r"(\\forall|\\exists!?)\s+((?:\\[A-Za-z]+|[A-Za-z])(?:[A-Za-z0-9'^_,{}^\\ -]*?))\s+\\in\s+"
     r"((?:\\[A-Za-z]+|\{[^{}]*\}|[^:\s])+?)\s*:"
 )
 
@@ -116,9 +116,18 @@ def rewrite_in_binders(tex: str) -> str:
     while True:
         m = IN_BINDER.search(tex)
         if not m:
-            return tex
+            break
         quant, varlist, sort = m.group(1), m.group(2), m.group(3)
         tex = tex[: m.start()] + f"{quant} {varlist} : {sort}," + tex[m.end():]
+    # The engine reads a binder's var list SPACE-separated (`\forall a b : S,`);
+    # the corpus commas (`\forall a,b : S,` and `\forall t, s \in \tau :`)
+    # would stop the binder at the first var (measured: T.T.BT.0.2's statement).
+    def _space_vars(m):
+        vars_ = re.sub(r"\s*,\s*", " ", m.group(3))
+        return f"{m.group(1)} {m.group(2)}{vars_} : "
+    tex = re.sub(r"((?:\\forall|\\exists!?))\s+([A-Za-z][A-Za-z']*)((?:\s*,\s*[A-Za-z][A-Za-z']*)+)\s*:\s*",
+                 _space_vars, tex)
+    return tex
 
 def normalize(tex: str) -> str:
     """Strip LaTeX scaffolding that carries no mathematical content."""
@@ -130,7 +139,12 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"(?<=[a-z)\]])\s*\\,\s*(?=\\|[a-z]|\d)", lambda m: " \\cdot ", tex)
     tex = SPACE.sub(" ", tex)
     tex = re.sub(r"\\tfrac|\\dfrac", r"\\frac", tex)
+    # a unary `+1` (`(\mathbb{N}, 0, +1, \le)`, `\sigma(0) = +1`) reads to
+    # the engine as `+` applied to `1` — the number stands for itself
+    tex = re.sub("([,(= ])" + chr(92) + "+(" + chr(92) + "d)",
+                 lambda m: m.group(1) + m.group(2), tex)
     tex = tex.replace("{}^+", "^+")           # the tick: `{}^+t` -> `^+t` (the engine's lexer has no empty braces)
+    tex = re.sub(r"\^\+([A-Za-z][A-Za-z0-9']*)", r"^+(\1)", tex)   # `^+t` -> `^+(t)` (a bare-arg tick lexes as a mod)
     tex = tex.replace(r"\exists!\,", r"\exists! ")
     tex = tex.replace(r"\vert{}", "|").replace(r"\Vert{}", r"\Vert")
     tex = tex.replace("iy", r"i \cdot y")     # the complex product `iy`
@@ -223,6 +237,39 @@ def tokens_of(tex: str) -> list:
             out.append(tok)
         elif c in "+-*/<>|":
             out.append(c); i += 1
+        elif c.isupper() or (c.islower() and i + 1 < len(tex) and tex[i + 1] in "_^"):
+            # a LETTER-HEADED word glyph with mods: `S_\Xi`, `D_\tau`,
+            # `p_{\mathcal{V}}` — the engine treats a capital as a glyph, and
+            # a modded one as one token; the corpus writes these as variables,
+            # so they must be declared (a lowercase letter with a CONTROL-WORD
+            # mod is such a glyph: `p_{\mathcal V}`, while `s_1` stays a var)
+            j = i + 1
+            tok = c
+            while j < len(tex) and tex[j] in "_^":
+                k = j + 1
+                if k < len(tex) and tex[k] == "{":
+                    d = 1; k += 1
+                    while k < len(tex) and d:
+                        if tex[k] == "{": d += 1
+                        elif tex[k] == "}": d -= 1
+                        k += 1
+                    tok += tex[j:k]; j = k
+                elif k < len(tex) and tex[k] == "\\":
+                    m3 = re.match(r"\\([A-Za-z]+|[^A-Za-z])", tex[k:])
+                    if m3:
+                        tok += tex[j:k + 1 + len(m3.group(1))]; j = k + 1 + len(m3.group(1))
+                    else:
+                        break
+                elif k < len(tex) and tex[k].isalnum():
+                    tok += tex[j:k + 1]; j = k + 1
+                else:
+                    break
+            if tok != c and ("\\" in tok or c.isupper()):
+                # a modded CAPITAL is a glyph token; a lowercase letter stays a
+                # variable UNLESS its mod carries a control word (`p_{\mathcal V}`
+                # is a glyph of the corpus, `s_1` a variable)
+                out.append(tok)
+            i = j
         else:
             i += 1
     return out
@@ -230,11 +277,16 @@ def tokens_of(tex: str) -> list:
 def head_of(lhs: str):
     """The operator token of a conjunct's lhs: the first non-metavariable token
     at DEPTH 0 (the `+` of `(x + i \cdot y)^*` sits at depth 1, the conjugate's
-    `*` at depth 0), else the first overall."""
+    `*` at depth 0), else the first overall. A `^`/`_` attachment (`V_{G_1}^\circ`,
+    `D_\tau`) belongs to the previous token — its control word is a mod, not an
+    operator — so attachments are skipped whole (measured: D.BT.1.7's
+    `V_{G_1}^\circ \cap V_{G_2}^\circ = \emptyset` grouped under the SUPERSCRIPT
+    `\circ` before this; D.BT.3.5's `C_{\mathfrak{q}}` under `\mathfrak`)."""
     depth = 0
     i = 0
     n = len(lhs)
     fallback = None
+    letter = None
     while i < n:
         c = lhs[i]
         if c in "{([":
@@ -244,6 +296,20 @@ def head_of(lhs: str):
         if c in "})]":
             depth = max(0, depth - 1)
             i += 1
+            continue
+        # a MOD attachment (`^\circ`, `_{G_1}`, `^{1+1}`, `^+` tick is NOT one)
+        if c in "_^" and not (c == "^" and i + 1 < n and lhs[i + 1] == "+"):
+            j = i + 1
+            if j < n and lhs[j] == "{":
+                d = 1; k = j + 1
+                while k < n and d:
+                    if lhs[k] == "{": d += 1
+                    elif lhs[k] == "}": d -= 1
+                    k += 1
+                i = k
+            else:
+                m2 = re.match(r"\\([A-Za-z]+|[^A-Za-z])", lhs[j:]) if j < n and lhs[j] == "\\" else None
+                i = j + (1 + len(m2.group(1)) if m2 else 1)
             continue
         m = None
         if c == "\\":
@@ -255,14 +321,64 @@ def head_of(lhs: str):
             if re.fullmatch(r"[a-z]", tok):
                 i += len(tok)
                 continue
+            if depth == 0 and c == "\\" and tok[1:].isalpha():
+                # a control word with ATTACHED mods (`\nu_{\mathcal R}(t)`,
+                # `\partial_{s_1} G_1`) is ONE glyph token: return the whole,
+                # not the bare control — the parser's `definition_symbol_id`
+                # homes the modded form, and a bare head would shadow it
+                # (measured: D.BT.0.7's `\nu_{\mathcal R}` node emitted a
+                # bare `\nu` line; coverage then demanded bare `\nu` from a
+                # node that homes `\nu_{\mathcal R}`).
+                j = i + len(tok)
+                if j < n and lhs[j] in "_^":
+                    j0 = j
+                    while j < n and lhs[j] in "_^":
+                        k = j + 1
+                        if k < n and lhs[k] == "{":
+                            d = 1; k += 1
+                            while k < n and d:
+                                if lhs[k] == "{": d += 1
+                                elif lhs[k] == "}": d -= 1
+                                k += 1
+                            j = k
+                        else:
+                            m2 = re.match(r"\\([A-Za-z]+|[^A-Za-z])", lhs[k:]) if k < n and lhs[k] == "\\" else None
+                            j = k + (1 + len(m2.group(1)) if m2 else 1)
+                    return lhs[i:j]
+                return tok
             if depth == 0:
                 return tok
             if fallback is None:
                 fallback = tok
             i += len(tok)
             continue
+        # a LETTER-HEADED glyph (`S_\Xi`, `C_{\mathfrak{q}}`, `G_1`) is itself
+        # the head when it leads the lhs and no operator follows (measured:
+        # D.BT.0.9's `S_\Xi(n)` used to land on the mod's `\Xi`/`op` and the
+        # whole block vanished, dangling `[D.BT.0.9]`). Mods belong to the letter.
+        if c.isupper() or (c.islower() and lhs[i + 1:i + 2] in "_^"):
+            j = i + 1
+            j0 = i
+            while j < n and lhs[j] in "_^":
+                k2 = j + 1
+                if k2 < n and lhs[k2] == "{":
+                    d = 1; k2 += 1
+                    while k2 < n and d:
+                        if lhs[k2] == "{": d += 1
+                        elif lhs[k2] == "}": d -= 1
+                        k2 += 1
+                    j = k2
+                else:
+                    m3 = re.match(r"\\([A-Za-z]+|[^A-Za-z])", lhs[k2:]) if k2 < n and lhs[k2] == "\\" else None
+                    j = k2 + (1 + len(m3.group(1)) if m3 else 1)
+            tok = lhs[j0:j]
+            if "\\" in tok or j > j0 + 1:
+                if depth == 0 and letter is None:
+                    letter = tok
+                i = j
+                continue
         i += 1
-    return fallback or "op"
+    return letter or fallback or "op"
 
 def find_top_op(s: str, op: str) -> int:
     """Index of `op` at depth 0, or -1. Word tokens need non-word neighbours."""
@@ -402,12 +518,39 @@ def split_sema(sema: str):
     sema = strip_binder(sema.strip())
     sema = normalize(sema)
     sema = strip_outer_pair(sema)
+    # AN IMPLICATION-FORM BODY (`premise \implies (definitions)`) defines the
+    # RIGHT side; the premise is a hypothesis, not a definition. Cutting here
+    # stops the premise's own `\wedge`s from splitting into fake conjuncts
+    # (measured: D.BT.1.7's `\partial_{s_1} G_1 = M - A \wedge ... \implies
+    # (G_2,s_2) \circ (G_1,s_1) := ...` leaked its premise into the node).
+    # Only a TOP-LEVEL `\implies` is the separator: one buried inside a
+    # set-builder (`\Bigl\{ ... : a \in \mathfrak{u} \implies ... \Bigr\}`,
+    # D.BT.2.2) is part of the body and must survive.
+    k = -1
+    depth = 0
+    i = 0
+    while i < len(sema):
+        c = sema[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and sema.startswith("\\implies", i):
+            k = i
+            i += len("\\implies") - 1
+        i += 1
+    if k >= 0:
+        sema = sema[k + len("\\implies"):].strip()
     parts, depth, cur, i, sign, iff_at = [], 0, "", 0, False, None
     while i < len(sema):
         c = sema[i]
-        if c == "\\" and sema.startswith("\\wedge", i) and depth == 0 and sign and iff_at is None:
-            parts.append(cur.strip()); cur = ""; sign = False
-            i += 6; continue
+        if c == "\\" and sema.startswith("\\wedge", i) and depth == 0 and sign:
+            nxt = sema[i + 6:].lstrip()
+            if iff_at is None or nxt.startswith("("):
+                # a parenthesised next clause (`a \iff b \wedge (c \iff d)`)
+                # is a new conjunct even inside an iff-body
+                parts.append(cur.strip()); cur = ""; sign = False
+                i += 6; continue
         if c in "{([":
             depth += 1
         elif c in "})]":
@@ -450,6 +593,10 @@ def conjunct_holdable(c: str) -> bool:
         if re.search(pat, c):
             return False
     if "^*" in c or B + "frac" in c:
+        return False
+    if B + "iff" in c and " " + B + "wedge " in c:
+        # a connective applied in the rhs of an iff (`t < s \iff t \le s \wedge t \neq s`)
+        # cannot be rendered (the dual-use `_fn` split has no Lean declaration)
         return False
     depth = 0
     eqs = 0
@@ -513,13 +660,25 @@ def convert_proof(proof: str, cites: dict) -> str:
         rhs = normalize(rhs)
         if "\\{" in rhs or "\\}" in rhs:
             continue                      # a set-builder inside a step: the grammar cannot hold it
+        if re.search(r"(?:^| )(?:\\implies|\\wedge|\\sum|\\prod|\\iint|\\int)(?: |\\_|\\^)", rhs):
+            continue                      # an implication/iteration step (with or without a mod
+                                          # glued on: `\sum_{e \in E_{G_1}}`): the row surface
+                                          # cannot hold it
+        if re.search(r"\\frac\b|\\dfrac|\\tfrac", rhs):
+            continue                      # a fraction in a step: no Lean term for it
+        if re.search(r"\d\^\{(?=[^0-9}])|(?<=\d)\^\{", rhs) and re.search(r"\d\^\{[^}]*[A-Za-z+]", rhs):
+            continue                      # `2^{1+1}`/`2^{n+1}`: a braced exponent with a letter or
+                                          # operator inside — the mod-argument grammar cannot
+                                          # hold an expression (measured on T.T.BT.0.4's row)
         cite = cites.get(i, [])
         tag = "[" + ", ".join(cite) + "]" if cite else ""
         steps = split_eqs(rhs)
         if not steps:
             continue
         if first:
-            out.append(normalize(lhs))    # the proof's one statement line
+            lhs2 = normalize(lhs)
+            if "_" + chr(92) + "mathcal" not in lhs2 and chr(92) + "_{" not in lhs2:
+                out.append(lhs2)          # the proof's one statement line
             first = False
         for s in steps:
             out.append(f"  = {s} {tag}".rstrip())
@@ -543,7 +702,11 @@ def usage_shape(tok: str, texts) -> str:
             before = t[p - 1] if p > 0 else ""
             after = t[p + len(tok)] if p + len(tok) < len(t) else ""
             expr_b = bool(re.search(r"[\w}\])]", before))
-            expr_a = bool(re.search(r"[\w\{(\\]", after))
+            # `(` after a token is an APPLICATION (`\mathcal R(t)`): the glyph
+            # takes an argument, so the use is prefix, not bare — before this,
+            # `\mathcal R` measured bare (arity 0) and applied uses emitted
+            # `R.mathcal_R t` against a nullary stub (Application type mismatch).
+            expr_a = bool(re.search(r"[\w\{(\\]", after)) or after == "("
             if expr_b and expr_a:
                 infix += 1
             elif expr_a:
@@ -622,22 +785,40 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
     used |= base
     missing = sorted(used - homed - EXEMPT)
     # the BARE base of every homed token is itself a glyph the statements can
-    # write (`\Omega_N` homed, `\Omega` written) — atomize it separately,
-    # unconditionally (a homed base whose declaring node refuses to parse is
-    # exactly the unhomed `\Omega` the coverage keeps reporting)
+    # write (`\Omega_N` homed, `\Omega` written) — atomize it separately
+    # (a homed base whose declaring node refuses to parse is exactly the
+    # unhomed `\Omega` the coverage keeps reporting). NOT a homed glyph's own
+    # base: `\wedge` is homed by its Sema (`a \wedge b = a \cap b`), and
+    # re-declaring it with a `Type:` stub shadowed the definition with a
+    # nullary ground field (`wedge : {α : Sort u} → α`) whose `_fn` variant
+    # never existed — every application of `\wedge` then failed.
     bases_of_homed = set()
     for t in list(homed):
-        mm = re.match(r"\\([A-Za-z]+)", t)
-        if mm:
-            bases_of_homed.add("\\" + mm.group(1))
-    missing = sorted((used - homed - EXEMPT) | bases_of_homed)
+        # every control INSIDE a homed token is itself writable:
+        # `\mu_{\mathrm{H}}` named means `\mathrm{H}` can be written
+        for mm in re.finditer(chr(92) + chr(92) + r"([A-Za-z]+)", t):
+            if chr(92) + mm.group(1) not in homed:
+                bases_of_homed.add(chr(92) + mm.group(1))
+        for mm in re.finditer(r"\{([^{}]*)\}", t):
+            bases_of_homed.update(tok for tok in tokens_of(mm.group(1)) if tok not in homed)
+    for t in list(used):
+        # a font command straight INSIDE a mod (`\mu_{\mathrm{H}}`, `\iint_{\mathrm{SU}(2)^2}`)
+        # is itself a glyph the coverage scan reads — the inner braces nest, so the
+        # plain `{...}` extraction above misses it; take every `<cmd>{...}` form
+        # (skipping any form the corpus already homes, like the bare `\wedge`).
+        for mm in re.finditer(chr(92) + chr(92) + r"([A-Za-z]+)(\{[^{}]*\})?", t):
+            cand = chr(92) + mm.group(1) + (mm.group(2) or "")
+            if cand not in homed:
+                bases_of_homed.add(cand)
+    missing = sorted((used - homed - EXEMPT) | (bases_of_homed - EXEMPT))
     n = 0
     fields = {}
     for tok in missing:
         n += 1
-        if tok in COMPILED:
+        if tok in COMPILED and tok not in homed:
             # the compound is CONSTRUCTED, per conversion.md: a Sema body
-            # composed from the ring (a raw Type: field would axiomize it)
+            # composed from the ring (a raw Type: field would axiomize it).
+            # The corpus's OWN definition wins over the compiled form.
             body, shape = COMPILED[tok]
             role = "Role: connective\n" if tok in CONNECTIVE else ""
             lhs = re.split(r" (?:=|\\iff) ", body, maxsplit=1)[0]
@@ -749,6 +930,8 @@ def main():
                         groups[op] = []
                         order.append(op)
                     groups[op].append(c)
+                emitted_any = False
+                first_emitted = False
                 if not order:
                     # every conjunct was skipped: the block still EXISTS for the
                     # corpus (theorems cite [D.BT.x.y]) — declare its head glyph
@@ -773,6 +956,7 @@ def main():
                     entries = groups[op]
                     headlhs = defn_lhs(entries[0])
                     glyph = shape_line(headlhs, op)
+                    emitted_any = True
                     if op == "|" or op == chr(92) + "|":
                         glyph = "| x |" if op == "|" else chr(92) + "| x " + chr(92) + "|"
                     if glyph.startswith("a ") and not glyph.endswith(" b"):
@@ -804,6 +988,8 @@ def main():
                             f"{bid}{sub}. {nm2}\n{glyph}\n{prose_line}Type: R.{field}\n")
                         homed.add(op)
                         n_def += 1
+                        if sub == "":
+                            first_emitted = True
                     else:
                         body = canon_sema([entries[0]])
                         fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
@@ -811,10 +997,25 @@ def main():
                             f"{bid}{sub}. {nm2}\n{glyph}\n{prose_line}Sema: {body}\n")
                         homed.add(op)
                         n_def += 1
+                        if sub == "":
+                            first_emitted = True
+                if not first_emitted and order:
+                    # the block's own id must exist for citations ([D.BT.1.4]):
+                    # the first head was skipped (postfix/letter shape) — declare
+                    # the head's bare glyph so the id resolves
+                    h2 = order[0]
+                    field = field_for(h2, taken_fields)
+                    taken_fields.add(field)
+                    fname = f"{bid.replace('.','_')}_{fname_base}.qbit"
+                    (OUT / "Era0/Strata0/Definitions" / fname).write_text(
+                        f"{bid}. {nm}\n{h2 if h2 in ('|', chr(92) + '|') else h2}\nType: R.{field}\n")
+                    n_def += 1
             elif typ:
                 (OUT / "Era0/Strata0/Definitions" / f"{bid.replace('.','_')}_{fname_base}.qbit").write_text(
                     f"{bid}. {nm}\n{prose_line}Type: {normalize(typ)}\n")
                 n_def += 1
+            if not emitted_any and order and not order[0] in homed and globals().get('stub_done') is None:
+                pass
             else:
                 skipped.append((bid, "no Sema and no Type"))
                 n_skip += 1
@@ -859,6 +1060,10 @@ def main():
                 field, ar = fields[tok]
                 args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
                 f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+            if ar >= 1:
+                # the emitter's dual-use split renders APPLIED uses as
+                # `<field>_fn` (crates/emit/src/module.rs) — the name must exist
+                f.write(f"  {field}_fn : {{α : Sort u}} → {args}\n")
         f.write("\n")
         # the STUB class: the corpus-specific objects whose defining forms
         # (set-builders, environments) the engine's surface cannot hold yet.
@@ -877,6 +1082,11 @@ def main():
             for tok, (field, ar) in chunk:
                 args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
                 f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+                if ar >= 1:
+                    # the emitter's dual-use split renders APPLIED uses as
+                    # `<field>_fn` — the name must exist (measured: `R.mathfrak_L_fn`
+                    # named by `\mathfrak{L}(t)` with no stub-side declaration)
+                    f.write(f"  {field}_fn : {{α : Sort u}} → {args}\n")
             f.write("\n")
             prev = name
         # the A-block chain the emitter's section variables name.

@@ -55,16 +55,10 @@ pub fn resolver_with_sorts<'a>(
          * `plus : (Prop) → (Prop) → Prop` for a corpus whose carrier is its own `Type`,
          * which is proof-irrelevant and not what the corpus says.
          */
-        if let Some(row) = ctx.by_id(id as i64)
-            && row.kind == "bound"
-        {
-            return fn_names.get(&id).cloned().unwrap_or_else(|| row.lean_name.clone());
-        }
         // Only the CARRIER is collapsed to `Prop`. A GENERATED sort (`\tau`) is its
         // own inductive type, so collapsing it would make the quantification in a
         // `\mu` theorem unrelated to the cases the corpus proves.
         if sorts.contains(&id) {
-            let _name = fn_names.get(&id).cloned().unwrap_or_else(|| lean_name_of(ctx, id));
             // A real inductive carrier — the generated τ/ℤ sorts OR a declarative
             // FORMATION — is NOT collapsed to `Prop`, so a binder over it quantifies
             // over the actual inductive (and a recursor `def` over it reduces).
@@ -75,6 +69,21 @@ pub fn resolver_with_sorts<'a>(
             if !is_formation {
                 return "Prop".to_string();
             }
+        }
+        if let Some(row) = ctx.by_id(id as i64)
+            && row.kind == "bound"
+        {
+            /* A BOUND GLYPH USED AS A BINDER TYPE COLLAPSES LIKE ANY OTHER SORT.
+             *
+             * `\exists u : \tau, t + u = s` marks `\tau` a sort (the binder-type
+             * scan), and the corpus's spaces are written over `Prop` — so the binder
+             * renders `fun u : Prop`. Before this, the bound-name branch won and the
+             * def read `Exists (fun u : R.tau => …)` — `R.tau : {α : Sort u} → α`
+             * is a VALUE, not a type, and Lean rejected the def with `Application
+             * type mismatch` (the goal's `\exists`-binder render of `\le`).
+             * A ground that genuinely types a carrier as `Type` declares it a
+             * FORMATION, which the branch above keeps intact. */
+            return fn_names.get(&id).cloned().unwrap_or_else(|| row.lean_name.clone());
         }
         fn_names.get(&id).cloned().unwrap_or_else(|| lean_name_of(ctx, id))
     }
