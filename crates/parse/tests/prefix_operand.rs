@@ -45,7 +45,9 @@ fn ctx() -> qubitick_ctx::Ctx {
             row(15, "\\mathcal{K}", None, 0),
             row(16, "\\mathfrak{E}", None, 0),
             // `\in` is a relation: `Role: relation` sets the Relation facet bit.
-            row(17, "\\in", None, qubitick_model::corpus::Facet::Relation.bits()),
+            row(17, r"\in", None, qubitick_model::corpus::Facet::Relation.bits()),
+            // `|` is a norm pair: the collector facet marks the bracket glyph.
+            row(20, "|", None, qubitick_model::corpus::Facet::Collector.bits()),
         ],
     )
 }
@@ -104,6 +106,50 @@ fn mid_expression_prefix_is_not_an_infix() {
     };
     assert_eq!(neg.primary, 11, "right conjunct head must be \\neg: {e:?}");
     assert_eq!(nargs.len(), 1, "\\neg must take ONE operand: {e:?}");
+}
+
+#[test]
+fn bracketed_binder_body_parses() {
+    // `\forall P \subseteq \tau : [ ( \tau_0 \in P ) ]` — the corpus wraps a
+    // binder body in `[ ... ]`, and the bracket reads as a grouping. Before the
+    // LBracket arm, the whole statement refused ("expected an expression").
+    let e = qubitick_parse::parse_expr(
+        r"\forall P : x, [ ( a \in P \wedge Q ) ]",
+        &ctx(),
+    )
+    .unwrap();
+    let qubitick_model::Expr::Binder(kind, _, body) = &e else {
+        panic!("expected a binder, got {e:?}");
+    };
+    assert_eq!(*kind, qubitick_model::BinderKind::Forall);
+    let qubitick_model::Expr::Apply(conj, args) = body.as_ref() else {
+        panic!("bracket body must reach the conjunction: {e:?}");
+    };
+    assert_eq!(conj.primary, 12, "head must be \\wedge: {e:?}");
+    assert_eq!(args.len(), 2);
+}
+
+#[test]
+fn norms_fold_inside_infix_rhs() {
+    // `x \wedge |a| = y`: the norm on the RIGHT of an infix used to be left as a
+    // bare opener symbol, and the fold consumed the interior as an OPERATOR.
+    let e = qubitick_parse::parse_expr(r"x \wedge |a| = y", &ctx()).unwrap();
+    let qubitick_model::Expr::Apply(eq, args) = &e else {
+        panic!("expected an equality, got {e:?}");
+    };
+    assert_eq!(eq.primary, qubitick_model::EQ_SYM);
+    let qubitick_model::Expr::Apply(conj, cargs) = &args[0] else {
+        panic!("left of = must be the conjunction: {e:?}");
+    };
+    assert_eq!(conj.primary, 12);
+    let qubitick_model::Expr::Apply(_norm, nargs) = &cargs[1] else {
+        panic!("right of \\wedge must be the norm: {e:?}");
+    };
+    assert_eq!(nargs.len(), 1);
+    let qubitick_model::Expr::Var(v) = &nargs[0] else {
+        panic!("norm interior must be `a`: {e:?}");
+    };
+    assert_eq!(v, "a");
 }
 
 #[test]

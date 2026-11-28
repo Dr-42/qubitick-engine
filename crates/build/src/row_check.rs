@@ -31,7 +31,7 @@
 //! here is the verdict.
 
 use qubitick_ctx::Ctx;
-use qubitick_db::Db;
+use qubitick_db::{Db, read::NodeHeader};
 use qubitick_model::{ChainJust, Expr, Node, ProofStep};
 
 /// What the corpus makes of one written row.
@@ -64,14 +64,30 @@ pub struct RowCheck {
 /// nth `= ` line of that block).
 pub fn check_nodes(conn: &Db, ctx: &Ctx, nodes: &[Node]) -> Vec<RowCheck> {
     let mut out = Vec::new();
+    // ONE rule table for the file: the corpus's citations, exactly as
+    // `cite_rules` spells them (a conjunctive line is several rules under one
+    // citation). Built once — a per-row build re-ingested the scope for every
+    // row of every chain.
+    let rules: Vec<(String, qubitick_rewrite::RewriteRule)> = crate::cite_rules(ctx, conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.cite, c.rule))
+        .collect();
+    let headers = qubitick_db::read::get_node_list(conn).unwrap_or_default();
     for node in nodes {
         let Node::Theorem(theorem) = node else { continue };
-        walk(conn, ctx, &theorem.proof, &mut out);
+        walk(ctx, &theorem.proof, &rules, &headers, &mut out);
     }
     out
 }
 
-fn walk(conn: &Db, ctx: &Ctx, steps: &[ProofStep], out: &mut Vec<RowCheck>) {
+fn walk(
+    ctx: &Ctx,
+    steps: &[ProofStep],
+    rules: &[(String, qubitick_rewrite::RewriteRule)],
+    headers: &[NodeHeader],
+    out: &mut Vec<RowCheck>,
+) {
     for step in steps {
         match step {
             ProofStep::Chain { rows } => {
@@ -82,18 +98,18 @@ fn walk(conn: &Db, ctx: &Ctx, steps: &[ProofStep], out: &mut Vec<RowCheck>) {
                         .clone()
                         .or_else(|| prev.clone())
                         .unwrap_or_else(|| row.rhs.clone());
-                    out.push(check_row(conn, ctx, row.line, &from, &row.rhs, &row.just));
+                    out.push(check_row(ctx, rules, headers, row.line, &from, &row.rhs, &row.just));
                     prev = Some(row.rhs.clone());
                 }
             }
             ProofStep::Case { arms, .. } => {
                 for arm in arms {
-                    walk(conn, ctx, &arm.body, out);
+                    walk(ctx, &arm.body, rules, headers, out);
                 }
             }
             ProofStep::Induction { cases, .. } | ProofStep::Recursor { cases, .. } => {
                 for case in cases {
-                    walk(conn, ctx, &case.body, out);
+                    walk(ctx, &case.body, rules, headers, out);
                 }
             }
             /* The steps that carry no rows of their own: `Rewrite { refs }` is a step the
@@ -105,8 +121,9 @@ fn walk(conn: &Db, ctx: &Ctx, steps: &[ProofStep], out: &mut Vec<RowCheck>) {
 }
 
 fn check_row(
-    conn: &Db,
     ctx: &Ctx,
+    rules: &[(String, qubitick_rewrite::RewriteRule)],
+    headers: &[NodeHeader],
     row: u32,
     from: &Expr,
     to: &Expr,
@@ -116,9 +133,8 @@ fn check_row(
        The row check once rebuilt the label from the parsed name, which drops the division tag
        the corpus numbers with, so a report described a citation with a string the file does
        not contain. Resolution is by the number; printing is by the node. */
-    let headers = qubitick_db::read::get_node_list(conn).unwrap_or_default();
     let printed = |name: &qubitick_model::CiteName| {
-        crate::cite_target::printed_label(ctx, &headers, name)
+        crate::cite_target::printed_label(ctx, headers, name)
     };
     let refs: Vec<String> = match just {
         ChainJust::Rewrite { refs } => refs.iter().map(|r| printed(&r.name)).collect(),
@@ -164,24 +180,29 @@ fn check_row(
             to: to.clone(),
         };
     }
-    let mut rules: Vec<(String, qubitick_rewrite::RewriteRule)> = Vec::new();
-    for c in &refs {
-        match crate::cite_target::rule_of_cite(conn, ctx, c) {
-            Some(rule) => rules.push((c.clone(), rule)),
-            None => {
-                return RowCheck {
-                    row,
-                    cite: Some(cite),
-                    refs: refs.len(),
-                    verdict: "unknown-cite",
-                    reaches: Vec::new(),
-                    from: from.clone(),
-                    to: to.clone(),
-                };
-            }
-        }
+    /* EVERY RULE EVERY CITED NAME CARRIES: a conjunctive line (`[A1.1]` names the
+       axiom's first statement, which holds several laws) contributes one rule PER
+       equation leaf under the same citation — `cite_rules` emits them all, and the
+       justifier tries any of them. A citation that names nothing stays an
+       `unknown-cite` (that one is provable). */
+    let selected: Vec<(String, qubitick_rewrite::RewriteRule)> = rules
+        .iter()
+        .filter(|(c, _)| refs.iter().any(|r| qubitick_rewrite::justify::base_cite(r) == c))
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        return RowCheck {
+            row,
+            cite: Some(cite),
+            refs: refs.len(),
+            verdict: "unknown-cite",
+            reaches: Vec::new(),
+            from: from.clone(),
+            to: to.clone(),
+        };
     }
-    match qubitick_rewrite::justify::justified_by_chain(from, to, &refs, &rules) {
+    let named: Vec<String> = selected.iter().map(|(c, _)| c.clone()).collect();
+    match qubitick_rewrite::justify::justified_by_chain(from, to, &named, &selected) {
         qubitick_rewrite::justify::Verdict::Yes => RowCheck {
             row,
             cite: Some(cite),

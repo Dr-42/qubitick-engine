@@ -107,6 +107,140 @@ IN_BINDER = re.compile(
     r"((?:\\[A-Za-z]+|\{[^{}]*\}|[^:\s])+?)\s*:"
 )
 
+def rewrite_langle(tex: str) -> str:
+    """The corpus's angle brackets become the engine's: `\langle a, b, c \rangle`
+    is a TUPLE, which the engine reads as `(a, b, c)` (the parenthesized vector);
+    `\langle X \rangle_{op}` is the op-CLOSURE, which becomes the modded opener
+    APPLIED: `\langle_{op}(X)` (a declared-glyph application, parseable today;
+    measured: A.1's `\mathfrak{E}_{<\omega} := \langle \mathbb{E} \rangle_{\Delta}`
+    and A.3's `\langle \tau, \tau_0, ^+ \rangle` held their whole statements)."""
+    out = []
+    i = 0
+    while True:
+        p = tex.find("\\langle", i)
+        if p < 0:
+            out.append(tex[i:])
+            break
+        q = tex.find("\\rangle", p + 7)
+        # a BRA-KET (`\\langle x | y \\rangle`) or a LONE bra (`\\langle x |`)
+        # is quantum notation, not a tuple — any `|` before the closing
+        # `\\rangle` (or no closing at all) leaves the text untouched
+        if q < 0 or "|" in tex[p + 7:q]:
+            out.append(tex[i:])
+            break
+        out.append(tex[i:p])
+        inner = tex[p + 7:q].strip()
+        after = tex[q + 7:]
+        m = re.match(r"_(?:\{([^{}]*)\}|([A-Za-z0-9]+))", after)
+        if m:
+            sub = m.group(1) or m.group(2)
+            out.append(f"\\langle_{{{sub}}}({inner})")
+            i = q + 7 + m.end()
+        else:
+            out.append(f"({inner})")
+            i = q + 7
+    return "".join(out)
+
+def rewrite_typed(tex: str) -> str:
+    """A statement-level TYPE ANNOTATION (`\pi : \mathbb{E} \to (\mathbb{V} \times
+    \mathbb{V}) \setminus \Delta_{\mathbb{V}}`, A.1; `\mathcal{R} : \tau \to
+    \mathfrak{E}_{<\omega}`, A.3) becomes a MEMBERSHIP: `\pi \in (\mathbb{E} \to ...)`.
+    The engine parses no bare colon outside a binder, and the annotation's content
+    is a claim that the symbol lives in the function space — which is what the
+    membership states. A colon that is a BINDER's (`\forall a b : \mathfrak{E},`,
+    `\exists! \mu_\star : \mathcal{B}(G)`), a SET BUILDER's (`\{ \mathfrak{u}_e : e
+    \in \mathbb{E}_{\mathfrak{L}} \}`), or a `[`-bodied `\forall P \subseteq \tau : [`
+    is the corpus's own syntax and stays: a quantifier's tail, a `{` before the
+    symbol, or a `[`/`,`/`;` right after the colon protects it."""
+    out = []
+    i = 0
+    left_pat = re.compile(r"(\\[A-Za-z]+(?:\{[^{}]*\})?(?:[_^](?:[^{}\\s]|\\[A-Za-z]+|\{[^{}]*\}))*)")
+    while True:
+        m = left_pat.search(tex, i)
+        if not m:
+            out.append(tex[i:])
+            break
+        sym = m.group(1)
+        j = m.end()
+        if not tex[j:j+1].isspace():
+            out.append(tex[i:j])
+            i = j
+            continue
+        k = j
+        while k < len(tex) and tex[k] == " ":
+            k += 1
+        if tex[k:k+1] != ":" or tex[k+1:k+2] == "=":
+            # `:=` is the DEFINING relation (D.BT.0.5's `\tau_+ := \tau \setminus
+            # \{\tau_0\}`), not a type annotation — its colon belongs to the `=`.
+            out.append(tex[i:k])
+            i = k
+            continue
+        after = k + 1
+        while after < len(tex) and tex[after] == " ":
+            after += 1
+        if tex[after:after+1] in "[,;":
+            out.append(tex[i:after])
+            i = after
+            continue
+        pre = tex[:m.start()]
+        if (pre.rfind("{") > pre.rfind("}")
+                or re.search(r"(?:\\forall|\\exists!?)(?:\s+\S+){0,2}\s*$", pre)):
+            out.append(tex[i:after])
+            i = after
+            continue
+        # the annotation's extent: to the next top-level `,`/`;`/`]` or `\wedge`/`\implies`
+        depth = 0
+        end = after
+        while end < len(tex):
+            c = tex[end]
+            if c == "\\":
+                nxt = re.match(r"\\([A-Za-z]+)", tex[end:])
+                word = nxt.group(1) if nxt else ""
+                if depth == 0 and word in ("wedge", "implies", "iff"):
+                    break
+                end += 1 + len(word)
+                continue
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and c in ",;":
+                break
+            end += 1
+        out.append(tex[i:m.start()])
+        out.append(sym + " \\in (")
+        out.append(tex[after:end].rstrip())
+        out.append(")")
+        i = end
+    return "".join(out)
+
+
+def rename_primes(tex: str) -> str:
+    """`e'` binds a NEW variable, but the lexer has no `'`. Rename each prime
+    stream to the stem plus `_p` (collision-checked per text): `e'` -> `e_p`,
+    `s_1'` -> `s_1_p`, `G_1'` -> `g_1_p` (a lower-case var; a capital would read
+    as a modded GLYPH — measured: A.1's `\forall e e' : \mathbb{E}` and
+    T.BT.1.4's `(G_1', s_1')` held their statements)."""
+    seen = {}
+    def repl(m):
+        base = m.group(1)
+        if base not in seen:
+            cand = base + "_p"
+            if cand[0].isupper():
+                cand = base.lower() + "_p"
+            k = 2
+            while cand in tex or cand in seen.values():
+                cand = (base.lower() if base[0].isupper() else base) + f"_p{k}"
+                k += 1
+            seen[base] = cand
+        return seen[base]
+    return re.sub(
+        r"([A-Za-z](?:_\{[^{}]*\}|_[A-Za-z0-9]+|\^\{[^{}]*\}|\^[A-Za-z0-9])*)'",
+        repl, tex)
+
+
 def rewrite_in_binders(tex: str) -> str:
     """The corpus types its binders with `\in` (`\forall t,s \in \tau :`),
     the engine's format with `:` (`\forall t,s : \tau,`). Rewrite the binder
@@ -125,8 +259,19 @@ def rewrite_in_binders(tex: str) -> str:
     def _space_vars(m):
         vars_ = re.sub(r"\s*,\s*", " ", m.group(3))
         return f"{m.group(1)} {m.group(2)}{vars_} : "
-    tex = re.sub(r"((?:\\forall|\\exists!?))\s+([A-Za-z][A-Za-z']*)((?:\s*,\s*[A-Za-z][A-Za-z']*)+)\s*:\s*",
+    tex = re.sub(r"((?:\\forall|\\exists!?))\s+([A-Za-z][A-Za-z0-9_']*)((?:\s*,\s*[A-Za-z][A-Za-z0-9_']*)+)\s*:\s*",
                  _space_vars, tex)
+    # A `\forall P \subseteq \tau : BODY` binder becomes a membership claim:
+    # `\forall P : \mathfrak{E}, P \subseteq \tau \implies BODY` — the engine
+    # binds only `:<sort>,` shapes, and the subset constraint is the claim itself
+    # (measured: A.3's induction axiom held its whole statement).
+    def _subset(m):
+        q = m.group(1)
+        v = m.group(2)
+        sort = m.group(3).strip()
+        return f"{q} {v} : \\mathfrak{{E}}, {v} \\subseteq {sort} \\implies"
+    tex = re.sub(r"(\\forall|\\exists!?)\s+([A-Za-z])\s+\\subseteq\s+(\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9]+)\s*:\s*",
+                 _subset, tex)
     return tex
 
 def normalize(tex: str) -> str:
@@ -144,8 +289,16 @@ def normalize(tex: str) -> str:
     tex = re.sub("([,(= ])" + chr(92) + "+(" + chr(92) + "d)",
                  lambda m: m.group(1) + m.group(2), tex)
     tex = tex.replace("{}^+", "^+")           # the tick: `{}^+t` -> `^+t` (the engine's lexer has no empty braces)
+    tex = re.sub(r"(\\(?:big(?:vee|cup|cap|wedge|sqcup|uplus)|sum|prod|iint|int|oint))_\{([A-Za-z][A-Za-z0-9_']*)\s+\\in\s+([^{}]*?)\s*\}",
+                 r"\1_{\2 : \3}", tex)   # `\bigvee_{t \in \tau}` -> `\bigvee_{t : \tau}`
+    tex = re.sub(r"(\\(?:partial)(?:_[A-Za-z0-9_{}\\]*)?)\s+([A-Za-z][A-Za-z0-9_]*)(?=\s*(?:=|\\wedge|\\implies|\\sim|\\))",
+                 r"\1(\2)", tex)             # `\partial_{s_1} G_1` -> `\partial_{s_1}(G_1)`
+    tex = rewrite_langle(tex)                 # `\langle a, b \rangle` tuples + `\langle X \rangle_\Delta` closures
+    tex = rewrite_typed(tex)                  # `\pi : \mathbb{E} \to (V \times V)` -> `\pi \in (\mathbb{E} \to ...)`
+    tex = rename_primes(tex)                  # `e'`, `G_1'` — the lexer has no apostrophe prime
     tex = re.sub(r"\^\+([A-Za-z][A-Za-z0-9']*)", r"^+(\1)", tex)   # `^+t` -> `^+(t)` (a bare-arg tick lexes as a mod)
     tex = tex.replace(r"\exists!\,", r"\exists! ")
+    tex = re.sub(r"(\\mathrm\{[A-Za-z]+\})\.(?=[A-Za-z0-9])", r"\1_", tex)  # `\mathrm{A}.k` -> `\mathrm{A}_k` (A.6's dropped-dot conjunct)
     tex = tex.replace(r"\vert{}", "|").replace(r"\Vert{}", r"\Vert")
     tex = tex.replace("iy", r"i \cdot y")     # the complex product `iy`
     # IMPLICIT PRODUCTS THE GENERATOR WRITES WITHOUT A SIGN: `p(c - b)` and
@@ -153,7 +306,7 @@ def normalize(tex: str) -> str:
     # grammar has no juxtaposition — the row would read as "not a proof row".
     tex = re.sub(r"\)\s*\(", lambda m: ") \\cdot (", tex)
     tex = re.sub(r"\)\s*(?=[0-9])", lambda m: ") \\cdot ", tex)
-    tex = re.sub(r"(?<![A-Za-z\\])([a-z])(?=\s*\()",
+    tex = re.sub(r"(?<![A-Za-z_\\])([a-z])(?=\s*\()",
                  lambda m: m.group(1) + " \\cdot ", tex)
     tex = rewrite_in_binders(tex)
     return re.sub(r"\s+", " ", tex).strip()
@@ -235,6 +388,8 @@ def tokens_of(tex: str) -> list:
                 else:
                     break
             out.append(tok)
+        elif c == "^" and tex[i + 1:i + 2] == "+":
+            out.append("^+"); i += 2; continue
         elif c in "+-*/<>|":
             out.append(c); i += 1
         elif c.isupper() or (c.islower() and i + 1 < len(tex) and tex[i + 1] in "_^"):
@@ -660,7 +815,7 @@ def convert_proof(proof: str, cites: dict) -> str:
         rhs = normalize(rhs)
         if "\\{" in rhs or "\\}" in rhs:
             continue                      # a set-builder inside a step: the grammar cannot hold it
-        if re.search(r"(?:^| )(?:\\implies|\\wedge|\\sum|\\prod|\\iint|\\int)(?: |\\_|\\^)", rhs):
+        if re.search(r"(?:^| )(?:\\implies|\\wedge|\\sum|\\prod|\\iint|\\int)(?: |_|\^)", rhs):
             continue                      # an implication/iteration step (with or without a mod
                                           # glued on: `\sum_{e \in E_{G_1}}`): the row surface
                                           # cannot hold it
@@ -702,11 +857,23 @@ def usage_shape(tok: str, texts) -> str:
             before = t[p - 1] if p > 0 else ""
             after = t[p + len(tok)] if p + len(tok) < len(t) else ""
             expr_b = bool(re.search(r"[\w}\])]", before))
-            # `(` after a token is an APPLICATION (`\mathcal R(t)`): the glyph
-            # takes an argument, so the use is prefix, not bare — before this,
-            # `\mathcal R` measured bare (arity 0) and applied uses emitted
-            # `R.mathcal_R t` against a nullary stub (Application type mismatch).
             expr_a = bool(re.search(r"[\w\{(\\]", after)) or after == "("
+            # `-` between two SPACED sides is the corpus's BINARY subtraction
+            # (`(b - a) + p \cdot (c - b)`), not the unary `-1`/`x^{-1}` the
+            # adjacency test sees; a spaced use is counted by skipping ONE space.
+            if tok == "-":
+                if before == " ":
+                    j = p - 2
+                    while j >= 0 and t[j] == " ":
+                        j -= 1
+                    if j >= 0:
+                        expr_b = bool(re.search(r"[\w}\])]", t[j]))
+                if after == " ":
+                    j = p + len(tok) + 1
+                    while j < len(t) and t[j] == " ":
+                        j += 1
+                    if j < len(t):
+                        expr_a = bool(re.search(r"[\w\{(\\]", t[j])) or t[j] == "("
             if expr_b and expr_a:
                 infix += 1
             elif expr_a:
@@ -719,6 +886,7 @@ def usage_shape(tok: str, texts) -> str:
     if prefix > 0:
         return "prefix"
     return "bare"
+
 
 def coverage_tokens(tex: str) -> list:
     """The coverage scanner's view of a text (crates/build/src/coverage.rs):
@@ -840,6 +1008,13 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
             ar = PRIM_ARITY.get(tok, 0)
             fields[tok] = (field, ar)
             glyph = {2: f"a {tok} b", 1: f"{tok} a"}.get(ar, tok)
+            # the cell is STILL a glyph of the corpus: the coverage check demands a
+            # homing D node for every token the statements write (`^+(t)`, `\tau_0`),
+            # and the ground's own declaration is not a node — before this, A.3's
+            # newly-parsed statement left `^+` unhomed and blocked every emission.
+            if tok == "^+":
+                p2 = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nm}.qbit"
+                p2.write_text(f"D.ATOM.{n:02d}. {nm}\n{glyph}\nType: R.{field}\n")
         else:
             # the remainder: a STUB — its defining form is a set-builder the
             # engine's surface cannot hold; declared with an explicit Type: so

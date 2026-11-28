@@ -49,14 +49,26 @@ pub fn justified(
         };
     };
     let name = base_cite(cite);
-    let Some((_, rule)) = rules.iter().find(|(c, _)| c == name) else {
-        return Verdict::UnknownCite;
-    };
-    let reaches: Vec<Expr> = try_rewrite(from, rule)
-        .into_iter()
-        .map(|(next, _)| next)
-        .filter(|next| !qubitick_pattern::expr_norm_eq(next, from))
+    /* EVERY RULE THE NAME CARRIES, not the first: a conjunctive line's leaves are
+       emitted under one citation (cite_rules), and a row may rewrite with any of
+       them — the first match used to answer "does not match" while a later leaf
+       (or a later directional application) reached the claim. */
+    let matched: Vec<&RewriteRule> = rules
+        .iter()
+        .filter(|(c, _)| c == name)
+        .map(|(_, r)| r)
         .collect();
+    if matched.is_empty() {
+        return Verdict::UnknownCite;
+    }
+    let mut reaches: Vec<Expr> = Vec::new();
+    for rule in matched {
+        for (next, _) in try_rewrite(from, rule) {
+            if !qubitick_pattern::expr_norm_eq(&next, from) {
+                reaches.push(next);
+            }
+        }
+    }
     if reaches
         .iter()
         .any(|next| qubitick_pattern::expr_norm_eq(next, to))
@@ -93,16 +105,23 @@ pub fn justified_by_chain(
     let mut laws: Vec<&RewriteRule> = Vec::new();
     for cite in cites {
         let name = base_cite(cite);
-        let Some((_, rule)) = rules.iter().find(|(c, _)| c == name) else {
+        let mut any = false;
+        for (_c, rule) in rules.iter().filter(|(c, _)| c == name) {
+            any = true;
+            laws.push(rule);
+        }
+        if !any {
             return Verdict::UnknownCite;
-        };
-        laws.push(rule);
+        }
     }
 
     const FRONTIER_CAP: usize = 64;
     let mut frontier: Vec<Expr> = vec![from.clone()];
     let mut seen: Vec<Expr> = vec![from.clone()];
-    for _ in 0..cites.len() {
+    /* A conjunctive citation is SEVERAL laws chained: `(a ∩ a) Δ (a ∩ a) → ∅`
+       under `[A1.1]` applies `a ∩ a = a` then `a Δ a = ∅` — two applications of
+       one citation. The depth bound is per-LAW, not per-citation. */
+    for _ in 0..cites.len() * 2 {
         let mut next: Vec<Expr> = Vec::new();
         for state in &frontier {
             for law in &laws {
@@ -141,7 +160,7 @@ pub fn justified_by_chain(
 
 /// The equation a citation names: `A1.1`, `D.BT.02`, `T.BT.44` — and, for an instance
 /// (`\ulcornerA1.1 b b a\urcorner`), the name inside the corners.
-fn base_cite(cite: &str) -> &str {
+pub fn base_cite(cite: &str) -> &str {
     let trimmed = cite.trim();
     if let Some(rest) = trimmed.strip_prefix(qubitick_model::format::CITE_OPEN) {
         let inner = rest

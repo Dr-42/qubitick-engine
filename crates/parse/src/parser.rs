@@ -278,6 +278,25 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
             }
             Ok((inner, next + 1))
         }
+        Some(Token::LBracket(_)) => {
+            // `[ ... ]` groups and vectors exactly like `( ... )`: the corpus
+            // wraps a binder body in brackets (`\forall P \subseteq \tau : [
+            // ( ... ) ]`, A.3), and a comma-separated `[a, b]` is its vector
+            // spelling (the commutator `[M, U \otimes U]`). Before this, a
+            // bracketed binder body refused the whole statement ("expected an
+            // expression" at the `[`).
+            if !starts_with_binder(tokens.get(pos + 1))
+                && has_top_level_comma_until(tokens, pos + 1)
+            {
+                let (els, next) = parse_bracket_list(tokens, pos + 1, ctx)?;
+                return Ok((StructExpr::Vector(els), next));
+            }
+            let (inner, next) = parse_flat(tokens, pos + 1, 0, ctx)?;
+            if !matches!(tokens.get(next), Some(Token::RBracket(_))) {
+                return Err(synth_diag(next, "expected ']'"));
+            }
+            Ok((inner, next + 1))
+        }
         Some(Token::Var(v, _)) => Ok((StructExpr::Var(v.clone()), pos + 1)),
         Some(Token::Forall(_)) => parse_binder(tokens, pos, BinderKind::Forall, ctx),
         Some(Token::Exists(_)) => parse_binder(tokens, pos, BinderKind::Exists, ctx),
@@ -489,6 +508,33 @@ fn parse_arg_list(
     }
 }
 
+/// A comma-separated `[ a, b, ... ]` list starting at the first element — the
+/// bracket mirror of `parse_arg_list`.
+fn parse_bracket_list(
+    tokens: &[Token],
+    pos: usize,
+    ctx: &Ctx,
+) -> Result<(Vec<StructExpr>, usize), Diagnostic> {
+    let mut args = Vec::new();
+    let mut pos = pos;
+    loop {
+        match tokens.get(pos) {
+            Some(Token::RBracket(_)) => return Ok((args, pos + 1)),
+            None => return Err(synth_diag(pos, "unclosed bracket list")),
+            _ => {
+                let (arg, next) = parse_flat(tokens, pos, 0, ctx)?;
+                args.push(arg);
+                pos = next;
+                match tokens.get(pos) {
+                    Some(Token::Comma(_)) => pos += 1,
+                    Some(Token::RBracket(_)) => return Ok((args, pos + 1)),
+                    _ => return Err(synth_diag(pos, "expected ',' or ']' in bracket list")),
+                }
+            }
+        }
+    }
+}
+
 /// Whether the braced group starting at `pos` (`{ … }`) contains a top-level
 /// comma — the SET-literal signal (`\{a, b, c\}`). A single-element `{x}` stays a
 /// braced-atom head. Scans to the matching `}`.
@@ -527,8 +573,8 @@ fn has_top_level_comma_until(tokens: &[Token], pos: usize) -> bool {
                 }
                 depth -= 1;
             }
-            Token::LParen(_) => depth += 1,
-            Token::RParen(_) => {
+            Token::LParen(_) | Token::LBracket(_) => depth += 1,
+            Token::RParen(_) | Token::RBracket(_) => {
                 if depth == 0 {
                     return false;
                 }
@@ -886,7 +932,24 @@ fn fold_infix(
             break;
         }
         pos += 1;
-        let (rhs, next) = parse_atom(tokens, pos, ctx)?;
+        let (mut rhs, mut next) = parse_atom(tokens, pos, ctx)?;
+        // A symmetric pair in the RIGHT operand (`x \wedge |a|`) opens a norm, as in
+        // `parse_bin_term`: the pair path lives there, and the fold's bare-`parse_atom`
+        // used to leave the opener as a bare symbol, then fold the operand as an
+        // OPERATOR (`x \wedge |\mathfrak{L}(t)| = y` refused — the norm's interior
+        // consumed the fold). Same shape as `parse_bin_term`'s opening pair.
+        if let StructExpr::Sym(ac) = &rhs
+            && is_sym_pair_glyph(ctx, ac.primary)
+            && starts_operand(tokens.get(next))
+        {
+            let (arg, n2) = parse_bin_term(tokens, next, ctx)?;
+            if matches!(tokens.get(n2), Some(Token::Symbol(id2, _)) if is_sym_pair_glyph(ctx, *id2)) {
+                next = n2 + 1;
+            } else {
+                next = n2;
+            }
+            rhs = StructExpr::Application(ac.clone(), vec![arg]);
+        }
         // The right operand takes only TIGHTER operators; an equal one is the outer
         // loop's, which is what makes the chain left-associative.
         let (rhs, next) = fold_infix(tokens, next, ctx, rhs, level + 1)?;

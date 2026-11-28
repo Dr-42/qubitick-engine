@@ -2334,10 +2334,12 @@ mod tests {
         let e = qubitick_parse::parse_expr("T_{jk}", &ctx).unwrap();
         match e {
             qubitick_model::Expr::Sym(ac) => {
-                let sub = ac.mods.r_sub.expect("subscript mod on T");
-                assert!(sub.primary != 0, "subscript must resolve to the `jk` symbol");
+                // The modded glyph is ONE registered symbol (the D-block's own
+                // tex): the absorb path merges the subscript into the tex, and
+                // the symbol row (not a structural r_sub) resolves the whole.
+                assert!(ac.primary != 0, "T_{{jk}} must resolve to its symbol row");
             }
-            other => panic!("expected Sym with a subscript mod, got {other:?}"),
+            other => panic!("expected Sym, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
     }

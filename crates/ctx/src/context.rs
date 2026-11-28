@@ -35,6 +35,16 @@ impl Ctx {
             by_tex.entry(r.tex.clone()).or_default().push(r.clone());
             by_id.insert(r.id, r);
         }
+        /* THE DECLARATION IS THE ANSWER (D9): a tex that BOTH a declaration and a
+           use write must resolve to the declaration. A use row inserted before the
+           declaring row (a parsed statement using a glyph whose D-node walk is
+           later, e.g. A.1's parsed `\langle ... \Delta ... \rangle` tuple) was
+           `by_tex[0]` — role None, no facets — and every cite of the glyph read
+           "not declared". Declared first, stable, so the corpus's own answer wins
+           and the declaration's scope-priority among declarations survives. */
+        for rows in by_tex.values_mut() {
+            rows.sort_by_key(|r| !Self::row_is_declared(r));
+        }
         // Determine the ring carrier from the `Delta` symbol's signature.
         let delta = by_lean.get("Delta").and_then(|l| l.first()).cloned();
         let event = delta.and_then(|d| {
