@@ -82,6 +82,9 @@
     },
     "render1b": {
       "kind": "render"
+    },
+    "verify1": {
+      "kind": "verify"
     }
   },
   "roots": [
@@ -151,6 +154,9 @@
               },
               {
                 "pane": "diag1"
+              },
+              {
+                "pane": "verify1"
               }
             ],
             "active": 0

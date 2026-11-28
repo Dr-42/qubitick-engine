@@ -848,6 +848,32 @@ fn walk_qbit(root: &Path) -> Vec<String> {
         .map(|p| p.display().to_string())
         .collect()
 }
+/// THE AXIOMS FOOTPRINT OF ONE FILE: what Lean says its theorems stand on
+/// (the same report the CLI's `qubitick axioms` prints, ground-relative).
+/// Reads the corpus fresh (build-side ingest), so it answers what a build
+/// would check, not a snapshot of the project.
+pub async fn get_axioms(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PathQuery>,
+) -> Response {
+    let Some(rel) = q.path else {
+        return (axum::http::StatusCode::BAD_REQUEST, "missing `path`").into_response();
+    };
+    let Some(path) = project_join(&state.corpus(), &rel) else {
+        return (axum::http::StatusCode::BAD_REQUEST, "illegal path").into_response();
+    };
+    let corpus = state.corpus();
+    let mut conn = state.db.lock().unwrap();
+    match qubitick_build::lean_check::axioms_report(&mut conn, &corpus, &path) {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("axioms: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

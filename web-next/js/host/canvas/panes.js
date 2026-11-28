@@ -80,6 +80,7 @@ export function createRegistry(app, deps) {
     pane('slate', 'Slate · corpus text', mounts('slate'), { inputs: [['ink', 'Text']], outputs: [['latex', 'Text'], ['html', 'Text']] });
     /* the corpus build report: errors and warnings, each with its file and line */
     pane('diag', 'Diagnostics · report', mounts('diag'), { category: 'settings' });
+    pane('verify', 'Verify · build · lean · axioms', mounts('verify'), { category: 'settings' });
     /* the wire layer's own switch: a boolean input, so a Constant or a program node can throw
        it, and a checkbox in the tile for when nothing is wired */
     pane('wires', 'Wires · view', mounts('wires'), { category: 'settings', inputs: [{ name: 'show', type: 'Bool' }], outputs: [{ name: 'visible', type: 'Bool' }] });

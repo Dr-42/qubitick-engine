@@ -23,6 +23,7 @@ import leanPane from './lean.js';
 import renderPane from './render.js';
 import outputPane from './output.js';
 import diagPane from './diag.js';
+import verifyPane from './verify.js';
 import slatePane from './slate.js';
 import symbolAddPane from './symbol-add.js';
 import settingsThemePane from './settings-theme.js';
@@ -111,6 +112,9 @@ export function createPaneRegistry() {
 
     // diag: in { diagnostics }, out { jump }, call { rerun } (M4.22)
     registerPane(diagPane);
+
+    // verify (M4.30): the corpus build, the file's Lean check, and its axiom footprint
+    registerPane(verifyPane);
 
     // graph: in { highlight, graphData }, out { selection }, call { resetCamera } (M4.26)
     registerPane(graphPane);

@@ -36,6 +36,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/ir", get(handlers_gap::get_ir).post(handlers_gap::post_ir))
         .route("/api/hl", post(handlers_gap::post_hl))
         .route("/api/lean", get(handlers_gap::get_lean))
+        .route("/api/axioms", get(handlers_gap::get_axioms))
         .route("/api/graph", get(handlers_gap::get_graph))
         .route("/api/diagnostics", get(handlers_gap::get_diagnostics))
         .route("/api/cite", get(handlers_gap::get_cite))

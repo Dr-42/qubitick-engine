@@ -663,40 +663,9 @@ fn main() -> anyhow::Result<()> {
             // none), so the same theorem can print two different footprints and both are
             // true — which is what makes this a report and not a gate.
             let mut db = qubitick_db::open_in_memory()?;
-            qubitick_build::ingest_corpus(&mut db, &root)?;
-            let scope = qubitick_build::pipeline::scope_of_path(&file);
-            let ctx = qubitick_ctx::build_ctx(&db, &scope)?;
-            let src_text = std::fs::read_to_string(&file)?;
-            let nodes = qubitick_parse::parse_content(&ctx, &src_text)?;
-            let names: Vec<String> = nodes.iter().map(|n| n.base().name.clone()).collect();
-            let emitted = qubitick_build::emit_file(&ctx, &db, &file)?;
-            let ground = qubitick_build::ground::for_check(&root).ok();
-            /* THE CORPUS AS OLEANS FIRST. The module being probed imports the modules
-               that define the glyphs it names, so a footprint cannot be read until the
-               corpus it belongs to has compiled. */
-            let tree = qubitick_build::pipeline::compiled_tree(
-                &db,
-                &qubitick_build::walk_qbit(&root),
-                ground.as_deref(),
-            )
-            .ok();
-            let footprints = qubitick_build::lean_check::axioms_footprint(
-                tree.as_deref().or(ground.as_deref()),
-                &emitted,
-                &names,
-            )?;
-            let rows: Vec<serde_json::Value> = footprints
-                .iter()
-                .map(|f| json!({ "name": f.name, "axioms": f.axioms }))
-                .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "file": file.display().to_string(),
-                    "ground": ground.map(|g| g.display().to_string()),
-                    "footprints": rows,
-                }))?
-            );
+            let report =
+                qubitick_build::lean_check::axioms_report(&mut db, &root, &file)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Scaffold {
             root,

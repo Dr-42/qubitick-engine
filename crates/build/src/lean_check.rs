@@ -812,3 +812,39 @@ mod tests {
         let _ = check_file(Path::new("scratch.lean"), "theorem t : True := by trivial", None);
     }
 }
+/// The full `qubitick axioms` report for one file: emit it, compile the corpus
+/// it imports, and read the Lean footprint of each theorem. Shared by the CLI
+/// and `GET /api/axioms` so both show the same ground-relative answer.
+pub fn axioms_report(
+    conn: &mut qubitick_db::Db,
+    root: &std::path::Path,
+    file: &std::path::Path,
+) -> anyhow::Result<serde_json::Value> {
+    crate::ingest_corpus(conn, root)?;
+    let scope = crate::pipeline::scope_of_path(file);
+    let ctx = qubitick_ctx::build_ctx(conn, &scope)?;
+    let src_text = std::fs::read_to_string(file)?;
+    let nodes = qubitick_parse::parse_content(&ctx, &src_text)?;
+    let names: Vec<String> = nodes.iter().map(|n| n.base().name.clone()).collect();
+    let emitted = crate::emit_file(&ctx, &*conn, file)?;
+    let ground = crate::ground::for_check(root).ok();
+    /* THE CORPUS AS OLEANS FIRST. The module being probed imports the modules
+       that define the glyphs it names, so a footprint cannot be read until the
+       corpus it belongs to has compiled. */
+    let tree = crate::pipeline::compiled_tree(
+        &*conn,
+        &crate::walk_qbit(root),
+        ground.as_deref(),
+    )
+    .ok();
+    let footprints = axioms_footprint(tree.as_deref().or(ground.as_deref()), &emitted, &names)?;
+    let rows: Vec<serde_json::Value> = footprints
+        .iter()
+        .map(|f| serde_json::json!({ "name": f.name, "axioms": f.axioms }))
+        .collect();
+    Ok(serde_json::json!({
+        "file": file.display().to_string(),
+        "ground": ground.map(|g| g.display().to_string()),
+        "footprints": rows,
+    }))
+}
