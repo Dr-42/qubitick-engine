@@ -275,7 +275,9 @@ def main():
     skipped = []
     used = set()          # every control token the corpus writes (for synthesis)
 
-    blocks = conn.execute("SELECT id, kind, symbol, name FROM block ORDER BY ord").fetchall()
+    blocks = conn.execute(
+        "SELECT id, kind, symbol, name, field_kind, annotation FROM block ORDER BY ord"
+    ).fetchall()
     # THE BT STRATUM ONLY: the axioms and the BT divisions. The other strata are
     # later ships; this translator's contract is the BT piece.
     blocks = [b for b in blocks
@@ -283,11 +285,18 @@ def main():
     for b in blocks:
         bid, kind, symbol, name = b["id"], b["kind"], b["symbol"], b["name"]
         fields = {f: field_text(conn, bid, f) for f in block_fields(conn, bid)}
-        nm = re.sub(r"[^A-Za-z0-9_.+^<>=*-]+", "_", symbol) or bid.replace(".", "_")
+        # THE NAME IS THE ANNOTATION'S (`qubitick_annotations.md` -> block.name),
+        # never the mangled symbol; the symbol only backs the FILE name.
+        ann_name = (b["name"] or "").strip()
+        nm = ann_name or re.sub(r"[^A-Za-z0-9_.+^<>=*-]+", "_", symbol) or bid.replace(".", "_")
+        fname_base = re.sub(r"[^A-Za-z0-9_.+^<>=*-]+", "_", nm) or bid.replace(".", "_")
+        prose = (b["annotation"] or "").strip().replace("\n", " ")
+        prose_line = (f"{'Phys' if b['field_kind'] == 'Phys' else 'Math'}: {prose}\n"
+                      if prose else "")
         if kind == "A":
             stmt = normalize(fields.get("Stmt", ""))
-            (OUT / "Era0/Strata0/Axioms" / f"A_{bid.replace('.','_')}_{nm}.qbit").write_text(
-                f"{bid}. {nm}\nStmt: {stmt}\n")
+            (OUT / "Era0/Strata0/Axioms" / f"A_{bid.replace('.','_')}_{fname_base}.qbit").write_text(
+                f"{bid}. {nm}\n{prose_line}Stmt: {stmt}\n")
             n_a += 1
         elif kind == "D":
             typ = fields.get("Type", "")
@@ -320,29 +329,34 @@ def main():
                     if len(entries) == 1:
                         gs, c = entries[0]
                         body = "".join(f"{g}\n" for g in gs)
-                        body += f"Sema: {canon_sema([c])}\n"
-                        nm2 = gs[0].replace("\\", "").replace("_", "").replace("^", "").replace("{", "").replace("}", "")
+                        body += f"{prose_line}Sema: {canon_sema([c])}\n"
+                        nm2 = nm
                         for j, extra in enumerate(gs[1:], start=1):
-                            en = extra.replace("\\", "").replace("_", "").replace("^", "").replace("{", "").replace("}", "")
-                            fname2 = f"{bid.replace('.','_')}.{1000 + j}_{nm}.qbit"
+                            en = re.sub(r"[^A-Za-z0-9_.+^<>=*]+", "", extra) or f"x{j}"
+                            fname2 = f"{bid.replace('.','_')}.{1000 + j}_{fname_base}.qbit"
                             (OUT / "Era0/Strata0/Definitions" / fname2).write_text(
-                                f"{bid}.{1000 + j}. {en}\n{extra}\n{body.split(chr(10), 1)[1]}")
+                                f"{bid}.{1000 + j}. {nm} ({en})\n{extra}\n{prose_line}{body.split(chr(10), 1)[1].lstrip()}")
                             n_def += 1
                     else:
                         gs = entries[0][0]
                         head_glyph = next((g for g in gs if head_of(g) == head), gs[0])
                         body = f"{head_glyph}\n"
-                        body += f"Sema: {canon_sema([c for (_, c) in entries])}\n"
-                        nm2 = head.replace("\\", "").replace("_", "").replace("^", "").replace("{", "").replace("}", "")
+                        body += f"{prose_line}Sema: {canon_sema([c for (_, c) in entries])}\n"
+                        nm2 = nm
                     sub = "" if gi == 0 else f".{sub_n}"
                     sub_n += 1
-                    fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{nm}.qbit"
+                    fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
+                    # sub-nodes disambiguate by their head; the block's own node
+                    # keeps the plain annotation name
+                    if sub and nm2 == nm:
+                        hc = head.replace("\\", "").replace("{", "").replace("}", "").strip()
+                        nm2 = f"{nm} ({hc})" 
                     (OUT / "Era0/Strata0/Definitions" / fname).write_text(
-                        f"{bid}{sub}. {nm2}\n{body}")
+                        f"{bid}{sub}. {nm2}\n{prose_line}{body}")
                     n_def += 1
             elif typ:
-                (OUT / "Era0/Strata0/Definitions" / f"{bid.replace('.','_')}_{nm}.qbit").write_text(
-                    f"{bid}. {nm}\nType: {typ}\n")
+                (OUT / "Era0/Strata0/Definitions" / f"{bid.replace('.','_')}_{fname_base}.qbit").write_text(
+                    f"{bid}. {nm}\n{prose_line}Type: {typ}\n")
                 n_def += 1
             else:
                 skipped.append((bid, "no Sema and no Type"))
@@ -350,15 +364,15 @@ def main():
         elif kind == "T":
             stmt = normalize(fields.get("Stmt", ""))
             proof = convert_proof(fields.get("Proof", ""), proof_cites(conn, bid))
-            (OUT / "Era0/Strata0/Theorems" / f"T_{bid.replace('.','_')}_{nm}.qbit").write_text(
-                f"{bid}. {nm}\nStmt: {stmt}\nProof:\n{proof}\n")
+            (OUT / "Era0/Strata0/Theorems" / f"T_{bid.replace('.','_')}_{fname_base}.qbit").write_text(
+                f"{bid}. {nm}\n{prose_line}Stmt: {stmt}\nProof:\n{proof}\n")
             n_thm += 1
         elif kind == "M":
             stmt = normalize(fields.get("Stmt", ""))
             proof = convert_proof(fields.get("Proof", ""), proof_cites(conn, bid))
             doi = fields.get("DOI", "")
-            (OUT / "Era0/Strata0/Definitions" / f"M_{bid.replace('.','_')}_{nm}.qbit").write_text(
-                f"{bid}. {nm}\nStmt: {stmt}\nProof:\n{proof}\nDOI: {doi}\n")
+            (OUT / "Era0/Strata0/Definitions" / f"M_{bid.replace('.','_')}_{fname_base}.qbit").write_text(
+                f"{bid}. {nm}\n{prose_line}Stmt: {stmt}\nProof:\n{proof}\nDOI: {doi}\n")
             n_m += 1
 
     print(f"D: {n_def}  T: {n_thm}  M: {n_m}  A: {n_a}  skipped: {n_skip}")
