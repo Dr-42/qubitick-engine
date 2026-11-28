@@ -402,21 +402,25 @@ def split_sema(sema: str):
     sema = strip_binder(sema.strip())
     sema = normalize(sema)
     sema = strip_outer_pair(sema)
-    parts, depth, cur, i, sign = [], 0, "", 0, False
+    parts, depth, cur, i, sign, iff_at = [], 0, "", 0, False, None
     while i < len(sema):
         c = sema[i]
-        if c == "\\" and sema.startswith("\\wedge", i) and depth == 0 and sign:
+        if c == "\\" and sema.startswith("\\wedge", i) and depth == 0 and sign and iff_at is None:
             parts.append(cur.strip()); cur = ""; sign = False
             i += 6; continue
         if c in "{([":
             depth += 1
         elif c in "})]":
             depth = max(0, depth - 1)
+            if iff_at is not None and depth < iff_at:
+                iff_at = None
         if (sema.startswith(":=", i) or sema.startswith(":\\iff", i)
                 or sema.startswith(":\\leftrightarrow", i)
-                or c == "=" or sema.startswith("\\iff", i)
-                or sema.startswith("\\leftrightarrow", i)):
+                or c == "="):
             sign = True
+        if (sema.startswith("\\iff", i) or sema.startswith("\\leftrightarrow", i)
+                or sema.startswith(":\\iff", i) or sema.startswith(":\\leftrightarrow", i)):
+            iff_at = depth          # a relational body: its own wedges stay whole
         cur += c; i += 1
     if cur.strip(): parts.append(cur.strip())
     out = []
@@ -433,13 +437,32 @@ def split_sema(sema: str):
 UNSUPPORTABLE = re.compile(r"\\begin\{|\\operatorname|\\\{|\\langle|\\rangle")
 
 def conjunct_holdable(c: str) -> bool:
-    """Can the engine's grammar plausibly hold this conjunct? Environments,
-    set-braces and bra-kets are refused (measured: the matrix `\begin{pmatrix}`
-    and `\{ |0\rangle ... \}` bodies fail to parse)."""
+    """Can the engine's grammar hold and the emitter render this conjunct?
+    Refused (each measured on the BT corpus): environments and set-braces;
+    implication-form bodies; the iteration family (\sum/\prod/\int);
+    transpose or conjugate annotations (\mathrm, `(...)^*`); two depth-0
+    `=` (a chain); a comma inside parens (a tuple `(u,v)`)."""
     if UNSUPPORTABLE.search(c):
         return False
-    return True
-
+    B = chr(92)
+    for pat in (B + B + "implies", B + B + "sum", B + B + "prod", B + B + "frac",
+                B + "b(?:int|iint)" + B + "b", B + B + "mathrm"):
+        if re.search(pat, c):
+            return False
+    if "^*" in c or B + "frac" in c:
+        return False
+    depth = 0
+    eqs = 0
+    for ch in c:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth >= 1:
+            return False
+        elif ch == "=" and depth == 0 and eqs < 2:
+            eqs += 1
+    return eqs < 2
 def canon_sema(conjs) -> str:
     """The engine's Sema shape for ONE conjunct: `lhs = rhs` or `lhs \iff rhs`.
     No outer parentheses (measured: a body that starts with `(` is refused at
@@ -592,12 +615,22 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
     # and `\Phi_0` both scan as the bare control in some statement) — declare the
     # bare form too, and a glyph in a ligature (`\rho_{\circ}` needs plain `\circ`)
     base = set()
-    for t in used:
+    for t in set(used) | set(homed):
         m = re.match(r"\\([A-Za-z]+)", t)
         if m:
             base.add("\\" + m.group(1))
     used |= base
     missing = sorted(used - homed - EXEMPT)
+    # the BARE base of every homed token is itself a glyph the statements can
+    # write (`\Omega_N` homed, `\Omega` written) — atomize it separately,
+    # unconditionally (a homed base whose declaring node refuses to parse is
+    # exactly the unhomed `\Omega` the coverage keeps reporting)
+    bases_of_homed = set()
+    for t in list(homed):
+        mm = re.match(r"\\([A-Za-z]+)", t)
+        if mm:
+            bases_of_homed.add("\\" + mm.group(1))
+    missing = sorted((used - homed - EXEMPT) | bases_of_homed)
     n = 0
     fields = {}
     for tok in missing:
@@ -705,10 +738,6 @@ def main():
                         skipped.append((bid, f"quotient-ring [X]: {c[:80]}")); n_skip += 1; continue
                     if not conjunct_holdable(c):
                         skipped.append((bid, f"unsupportable: {c[:80]}")); n_skip += 1; continue
-                    if re.search(r"\^?\*|\\frac", c):
-                        # a postfix conjugate `(...)^*`, or a `\frac{...}{...}` body:
-                        # the engine's grammar holds neither as a definition
-                        skipped.append((bid, f"postfix/frac: {c[:70]}")); n_skip += 1; continue
                     op = head_of(defn_lhs(c))
                     if op in PRIMITIVES:
                         # the ring cell is not re-defined: everything composes
@@ -720,11 +749,38 @@ def main():
                         groups[op] = []
                         order.append(op)
                     groups[op].append(c)
+                if not order:
+                    # every conjunct was skipped: the block still EXISTS for the
+                    # corpus (theorems cite [D.BT.x.y]) — declare its head glyph
+                    # as a stub so the citations resolve
+                    firstlhs = defn_lhs(conj[0]) if conj else ""
+                    h = head_of(firstlhs)
+                    if h and h != "op":
+                        glyph = shape_line(firstlhs, h)
+                        if h == "|" or h == chr(92) + "|":
+                            glyph = "| x |" if h == "|" else chr(92) + "| x " + chr(92) + "|"
+                        field = field_for(h, taken_fields)
+                        taken_fields.add(field)
+                        type_homes[h] = (field, 1 if glyph.startswith(h) else 0)
+                        fname = f"{bid.replace('.','_')}_{fname_base}.qbit"
+                        (OUT / "Era0/Strata0/Definitions" / fname).write_text(
+                            f"{bid}. {nm}\n{glyph}\nType: R.{field}\n")
+                        n_def += 1
+                    elif h == "op" and typ:
+                        skipped.append((bid, f"signature Type, no name: {typ[:60]}")); n_skip += 1
                 sub_n = 1
                 for gi, op in enumerate(order):
                     entries = groups[op]
                     headlhs = defn_lhs(entries[0])
                     glyph = shape_line(headlhs, op)
+                    if op == "|" or op == chr(92) + "|":
+                        glyph = "| x |" if op == "|" else chr(92) + "| x " + chr(92) + "|"
+                    if glyph.startswith("a ") and not glyph.endswith(" b"):
+                        # a postfix form (`a \circ`) — the format has no postfix line
+                        skipped.append((bid, f"postfix glyph: {glyph[:40]}")); n_skip += 1; continue
+                    if op == "op" or (glyph.strip() == op and re.match(r"^[A-Za-z]", op)):
+                        # an unnameable or letter-headed glyph (`O(n)`, `n_E(v)`)
+                        skipped.append((bid, f"letter head: {glyph[:40]}")); n_skip += 1; continue
                     nm2 = nm
                     if len(order) > 1:
                         hc = op.replace("\\", "").replace("{", "").replace("}", "").strip()
