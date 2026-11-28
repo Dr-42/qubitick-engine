@@ -41,8 +41,8 @@ export const ENDPOINTS = [
   { name: 'file.get', method: 'GET', path: '/api/file', response: (raw) => JSON.parse(raw) },
   { name: 'file.save', method: 'POST', path: '/api/file' },
   // Lean
-  { name: 'lean.get', method: 'GET', path: '/api/lean', response: (raw) => JSON.parse(raw) }
-  { name: 'axioms.get', method: 'GET', path: '/api/axioms' },,
+  { name: 'lean.get', method: 'GET', path: '/api/lean', response: (raw) => JSON.parse(raw) },
+  { name: 'axioms.get', method: 'GET', path: '/api/axioms' },
   // A whole-corpus check. The report carries `verified`, `failures[]` and
   // `warnings[]` in the same diagnostic shape the CLI prints.
   { name: 'build.post', method: 'POST', path: '/api/build', response: (raw) => JSON.parse(raw) },
