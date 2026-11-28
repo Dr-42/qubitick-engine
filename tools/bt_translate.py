@@ -228,13 +228,41 @@ def tokens_of(tex: str) -> list:
     return out
 
 def head_of(lhs: str):
-    """The operator token of a conjunct's lhs: the first token that is not a
-    metavariable (a bare lowercase letter)."""
-    for t in tokens_of(lhs):
-        if re.fullmatch(r"[a-z]", t):
+    """The operator token of a conjunct's lhs: the first non-metavariable token
+    at DEPTH 0 (the `+` of `(x + i \cdot y)^*` sits at depth 1, the conjugate's
+    `*` at depth 0), else the first overall."""
+    depth = 0
+    i = 0
+    n = len(lhs)
+    fallback = None
+    while i < n:
+        c = lhs[i]
+        if c in "{([":
+            depth += 1
+            i += 1
             continue
-        return t
-    return "op"
+        if c in "})]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        m = None
+        if c == "\\":
+            m = re.match(r"\\([A-Za-z]+|[^A-Za-z])", lhs[i:])
+        elif c in "+-*/<>|":
+            m = re.match(r"[+\-*/<>|]", lhs[i:])
+        if m:
+            tok = m.group(0)
+            if re.fullmatch(r"[a-z]", tok):
+                i += len(tok)
+                continue
+            if depth == 0:
+                return tok
+            if fallback is None:
+                fallback = tok
+            i += len(tok)
+            continue
+        i += 1
+    return fallback or "op"
 
 def find_top_op(s: str, op: str) -> int:
     """Index of `op` at depth 0, or -1. Word tokens need non-word neighbours."""
@@ -324,6 +352,34 @@ RESERVED = {"end", "where", "class", "extends", "namespace", "section",
             "export", "include", "init", "notation", "infix", "prefix",
             "postfix", "local", "private", "protected", "deriving", "let",
             "fun", "with", "rec", "show", "have", "from", "open"}
+
+# =====================================================================
+# THE RING CELL — the corpus's irreducible minimum (conversion.md):
+# the ring operations, the top, and the formations, all in the corpus's
+# OWN ground. Everything else the corpus writes must be COMPOSED from
+# these (a Sema), never raw-declared: a raw `Type:` field turns a
+# constructed entity into an uninterpreted axiom, which is the whole
+# reason the Sema/Type split exists.
+# =====================================================================
+PRIMITIVES = {
+    r"\Delta", r"\cap", r"\emptyset", r"\mathcal{K}",
+    r"\mathfrak{E}", r"\tau", r"\tau_0", r"^+",
+}
+PRIM_ARITY = {r"\Delta": 2, r"\cap": 2, r"\emptyset": 0, r"\mathcal{K}": 0,
+              r"\mathfrak{E}": 0, r"\tau": 0, r"\tau_0": 0, r"^+": 1}
+
+# The compiled forms conversion.md gives: each connective is a polynomial
+# in (Δ, ∩, 𝒦); equality is Δ-nullity; membership is registration.
+COMPILED = {
+    r"\neg":      (r"\neg a = \mathcal{K} \Delta a", "prefix"),
+    r"\wedge":    (r"a \wedge b = a \cap b", "infix"),
+    r"\vee":      (r"a \vee b = \mathcal{K} \Delta ((\mathcal{K} \Delta a) \cap (\mathcal{K} \Delta b))", "infix"),
+    r"\implies":  (r"a \implies b = \mathcal{K} \Delta (a \cap (\mathcal{K} \Delta b))", "infix"),
+    r"\in":       (r"x \in a \iff x \cap a = x", "infix"),
+    r"\subseteq": (r"a \subseteq b \iff a \cap b = a", "infix"),
+    r"\cup":      (r"a \cup b = \mathcal{K} \Delta ((\mathcal{K} \Delta a) \cap (\mathcal{K} \Delta b))", "infix"),
+    r"\setminus": (r"a \setminus b = a \cap (\mathcal{K} \Delta b)", "infix"),
+}
 
 # ---------------------------------------------------------------- Sema → nodes
 
@@ -542,11 +598,22 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
             base.add("\\" + m.group(1))
     used |= base
     missing = sorted(used - homed - EXEMPT)
-    atoms = []
     n = 0
     fields = {}
     for tok in missing:
         n += 1
+        if tok in COMPILED:
+            # the compound is CONSTRUCTED, per conversion.md: a Sema body
+            # composed from the ring (a raw Type: field would axiomize it)
+            body, shape = COMPILED[tok]
+            role = "Role: connective\n" if tok in CONNECTIVE else ""
+            lhs = re.split(r" (?:=|\\iff) ", body, maxsplit=1)[0]
+            nm = field_for(tok, taken)
+            taken.add(nm)
+            nmf = re.sub(r"\W+", "_", nm)
+            p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nmf}.qbit"
+            p.write_text(f"D.ATOM.{n:02d}. {nm}\n{lhs}\n{role}Sema: {body}\n")
+            continue
         shape = usage_shape(tok, texts)
         if tok in CONNECTIVE:
             role = "Role: connective\n"
@@ -554,17 +621,21 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
             role = ""
         field = field_for(tok, taken)
         taken.add(field)
-        if shape == "infix":
-            glyph, ar = f"a {tok} b", 2
-        elif shape == "prefix":
-            glyph, ar = f"{tok} a", 1
-        elif tok == r"\|":
-            glyph, ar = r"\| x \|", 1
-        elif tok == "|":
-            glyph, ar = "| x |", 1          # the corpus's `|X|` cardinality/norm bars
+        if tok in PRIMITIVES:
+            # the ring cell: the corpus's own ground carries these, and only these
+            ar = PRIM_ARITY.get(tok, 0)
+            fields[tok] = (field, ar)
+            glyph = {2: f"a {tok} b", 1: f"{tok} a"}.get(ar, tok)
         else:
-            glyph, ar = tok, 0
-        fields[tok] = (field, ar)
+            # the remainder: a STUB — its defining form is a set-builder the
+            # engine's surface cannot hold; declared with an explicit Type: so
+            # the corpus parses, and reported until it can be constructed
+            fields[tok] = (field, 2 if shape == "infix" else (1 if shape == "prefix" else 0))
+            glyph = {"infix": f"a {tok} b", "prefix": f"{tok} a", "bare": tok}.get(shape, f"a {tok} b")
+            if tok == r"\|":
+                glyph = r"\| x \|"
+            elif tok == "|":
+                glyph = "| x |"
         nm = re.sub(r"\W+", "_", field)
         p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nm}.qbit"
         p.write_text(f"D.ATOM.{n:02d}. {nm}\n{glyph}\n{role}Type: R.{field}\n")
@@ -634,7 +705,15 @@ def main():
                         skipped.append((bid, f"quotient-ring [X]: {c[:80]}")); n_skip += 1; continue
                     if not conjunct_holdable(c):
                         skipped.append((bid, f"unsupportable: {c[:80]}")); n_skip += 1; continue
+                    if re.search(r"\^?\*|\\frac", c):
+                        # a postfix conjugate `(...)^*`, or a `\frac{...}{...}` body:
+                        # the engine's grammar holds neither as a definition
+                        skipped.append((bid, f"postfix/frac: {c[:70]}")); n_skip += 1; continue
                     op = head_of(defn_lhs(c))
+                    if op in PRIMITIVES:
+                        # the ring cell is not re-defined: everything composes
+                        # FROM it (conversion.md), and the ring atom carries it
+                        skipped.append((bid, f"ring-cell: {c[:60]}")); n_skip += 1; continue
                     if not op:
                         skipped.append((bid, f"no glyph in conjunct: {c[:60]}")); n_skip += 1; continue
                     if op not in groups:
@@ -706,7 +785,10 @@ def main():
         fields[tok] = home
     print(f"atoms: {len(fields)}")
 
-    # ---- the corpus's own ground: contract + the Type:-homed vocabulary + the chain ----
+    # ---- the corpus's own ground: contract + the RING CELL + the chain ----
+    # conversion.md's floor: only the ring operations, the top, and the
+    # formations are primitive. They are the corpus's ground vocabulary; the
+    # compounds are Sema-constructed, and nothing else is raw-declared here.
     contract = Path("/home/dsh/workspace/qubitick-engine/prelude/Qubitick/HL.lean")
     gp = OUT / "prelude/Qubitick"
     gp.mkdir(parents=True, exist_ok=True)
@@ -714,12 +796,34 @@ def main():
         f.write(contract.read_text())
         f.write("\n\n-- ── the corpus's own vocabulary (this project's, not the engine's) ──\n")
         f.write("universe u\n\n")
+        # the ring cell: the irreducible primitives ONLY.
         f.write("class ISA where\n")
-        for tok, (field, ar) in sorted(fields.items(), key=lambda kv: kv[1][0]):
-            args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
-            f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+        for tok in sorted(PRIMITIVES):
+            if tok in fields:
+                field, ar = fields[tok]
+                args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
+                f.write(f"  {field} : {{α : Sort u}} → {args}\n")
         f.write("\n")
+        # the STUB class: the corpus-specific objects whose defining forms
+        # (set-builders, environments) the engine's surface cannot hold yet.
+        # They are declared so the corpus parses, and are the next round's
+        # construction work — not part of the ring cell. Chunked, because one
+        # class cannot carry more than ~255 fields.
+        stubs = sorted((t, hv) for t, hv in fields.items() if t not in PRIMITIVES)
+        CHUNK = 100
         prev = "ISA"
+        i = 0
+        while i < len(stubs):
+            chunk = stubs[i:i + CHUNK]
+            i += CHUNK
+            name = "BT" if prev == "ISA" else prev + "_V"
+            f.write(f"class {name} extends {prev} where\n")
+            for tok, (field, ar) in chunk:
+                args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
+                f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+            f.write("\n")
+            prev = name
+        # the A-block chain the emitter's section variables name.
         for cname in chain:
             f.write(f"class {cname} extends {prev} where\n\n")
             prev = cname

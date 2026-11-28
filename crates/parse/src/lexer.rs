@@ -408,18 +408,33 @@ pub fn lex(src: &str, ctx: &Ctx) -> Result<Vec<Token>, LexError> {
                     qubitick_model::corpus::braced_group_count(bytes, i, n);
                 let braced_args = consecutive_braces >= 2;
                 if !braced_args && i < n && bytes[i] == b'{' {
-                    i += 1;
-                    let mut arg = String::new();
-                    while i < n && bytes[i] != b'}' {
-                        arg.push(bytes[i] as char);
+                    /* THE GROUP IS ONE DECORATION, GLUED VERBATIM —
+                       `\widehat{\mathfrak{L}}` and `\overline{\Delta_{m-1}(\mathbb{Q})}`
+                       are single symbols. The brace content must be consumed BALANCED
+                       (an inner `{...}` like `\Delta_{m-1}` or `\mathfrak{L}` closes
+                       before the group does) and the group's own closing brace kept:
+                       the coverage pass scans statements with control_words(), which
+                       glues the same group WITH its closing brace, and a declared
+                       tex that lost the `}` never matched it (`\widehat{\mathfrak{L}`
+                       vs `\widehat{\mathfrak{L}}` — the three unhomed glyphs the BT
+                       build reported). */
+                    let start = i;
+                    let mut depth = 0usize;
+                    while i < n {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
                         i += 1;
                     }
-                    if i < n {
-                        i += 1; // consume '}'
-                    }
-                    tex.push('{');
-                    tex.push_str(&arg);
-                    tex.push('}');
+                    tex.push_str(&src[start..i]);
                 }
                 // Absorb trailing mods (`_`/`^`) — NESTING-AWARE.
                 absorb_mods(&mut tex, bytes, &mut i, n);

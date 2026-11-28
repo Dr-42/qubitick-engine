@@ -1759,18 +1759,29 @@ fn command_tex(src: &str, i: &mut usize) -> Option<String> {
     let is_braced_apply = qubitick_model::corpus::braced_group_count(b, *i, b.len()) >= 2;
     // Optional braced argument, e.g. ``\mathbb{Z}``.
     if !is_braced_apply && *i < b.len() && b[*i] == b'{' {
-        *i += 1;
-        let mut arg = String::new();
-        while *i < b.len() && b[*i] != b'}' {
-            arg.push(b[*i] as char);
+        /* THE GROUP IS ONE DECORATION, GLUED VERBATIM AND BALANCED: an inner
+           `{...}` (`\mathfrak{L}` inside `\widehat{\mathfrak{L}}`, `\Delta_{m-1}`
+           inside `\overline{\Delta_{m-1}(\mathbb{Q})}`) closes before the group
+           does, and the group's own closing brace stays — the coverage scan and
+           the lexer glue the same way, and a tex that lost its last `}` never
+           matched them (the BT unhomed `\widehat{\mathfrak{L}}`s). */
+        let start = *i;
+        let mut depth = 0usize;
+        while *i < b.len() {
+            match b[*i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        *i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
             *i += 1;
         }
-        if *i < b.len() {
-            *i += 1; // consume '}'
-        }
-        tex.push('{');
-        tex.push_str(&arg);
-        tex.push('}');
+        tex.push_str(&src[start..*i]);
     }
     // Optional mod suffixes (`_`/`^`): `\\le_{\\tau}`, `\\ge_{0}^{\\mathbb{Z}}`,
     // `\\uparrow_{\\mathbb{Z}^{-}}`. Nesting-aware and shared with
