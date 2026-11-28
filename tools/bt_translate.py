@@ -14,20 +14,33 @@ Output: one .qbit file per node under /tmp/bt_corpus.
   A block  -> Axioms/A_<id>_<name>.qbit, `Stmt:` (one statement).
   D block  -> one or more Definition nodes, one per GLYPH the Sema defines:
               the first conjunct's head keeps the block's id; the rest are
-              sub-numbered (`D.BT.0.5.2` ...). Multi-case definitions of the
-              same head (`t + \tau_0 = t` and `t + {}^+s = ...`) stay in ONE
-              node as the engine's parenthesised `(A = B) \wedge (C = D)`.
+              sub-numbered (`D.BT.0.5.2` ...). A head with a SINGLE conjunct
+              keeps its `Sema:`; a head with SEVERAL conjuncts (a recursive or
+              multi-case definition) is declared with `Type: R.<field>`
+              instead — the engine cannot render a multi-case body as a Lean
+              term, and its own failure message says to bind the glyph with
+              `Type:` (measured: `a + \tau_0 = a \wedge a + {}^+b = ...` ->
+              "cannot be rendered as a Lean term. Bind the glyph with
+              `Type:`"). Conjuncts the engine's grammar cannot hold (matrix
+              environments, set-braces, bra-kets, tuple pairs) are skipped
+              with a reason; a node whose conjuncts all fail still declares
+              its glyph via `Type:`.
   T block  -> Theorems/T_<id>.qbit, chain-proof rows, cites from the DB rows.
-  M block  -> Definitions/M_<id>.qbit, `Stmt:` + `Proof:` + `DOI:` (a derived
-              premise: a theorem when it carries a proof).
+  M block  -> Definitions/M_<id>.qbit, `Stmt:` + `DOI:`, and `Proof:` only
+              when the DB carries one (all 18 BT M blocks do; an M with a
+              proof is a derived premise — the engine reads it as a theorem).
 
-Design goals:
-  * MINIMIZE ATOMS: the A-block vocabulary the corpus never defines (Δ, ∩, ∅,
-    𝒦, 𝔈, τ, ...) is declared ONCE as synthesized D.ATOM nodes; everything the
-    corpus defines stays as its Sema.
-  * The corpus's `Type:` fields are typing FORMULAS, not the engine's
-    signature lines; a node keeps its `Sema:` and drops `Type:` (the engine
-    refuses the pair), keeping `Type:` only when the block has no `Sema:`.
+The glyphs the corpus writes but no D node declares (the A-block vocabulary
+and every other primitive) are synthesized as `D.ATOM.<n>` nodes with a
+`Type: R.<field>` line — a bare glyph line declares nothing (the coverage
+check's own hint: "add a D node whose glyph line is X, with a `Type:` or
+`Sema:`"). The corpus's own ground carries the matching vocabulary: the
+16-name contract plus `class ISA` whose fields are the Type:-homed glyphs
+(typed `{α : Sort u} → ...` by their shape so carries like `\mathfrak{E}` and
+`\tau` both unify), plus one empty chain class per A block (the corpus's
+laws as `ax_<k>` fields land in a later round; an empty `class Realm extends
+ISA where` is what the emitter's `section variable [R : <class>]` needs —
+measured: without the class, every module fails `Unknown identifier`).
 """
 
 import json, re, sys
@@ -39,7 +52,6 @@ from qcorpus import db, store          # noqa: E402  (their code, read-only)
 SRC = "/home/dsh/genspace/qubitick_db/data/corpus/qubitick_source.md"
 ANN = "/home/dsh/genspace/qubitick_db/data/corpus/qubitick_annotations.md"
 OUT = Path("/tmp/bt_corpus")
-MANIFEST = Path("/tmp/atom_ids.json")
 
 # ---------------------------------------------------------------- the DB
 
@@ -63,21 +75,30 @@ def proof_cites(conn, block_id):
     for r in conn.execute(
             "SELECT row, literal FROM citation WHERE block_id = ? AND field = 'Proof'"
             " AND kind = 'block' ORDER BY row, ord", (block_id,)).fetchall():
-        out.setdefault(r["row"], []).append(r["literal"])
+        lit = r["literal"]
+        # THE ENGINE'S CITE SPELLINGS (crates/build/src/cites.rs): an axiom's
+        # statement is `[A4.2]` (no dot after the A, line = statement), and an
+        # M block WITH a proof is a theorem, cited `[T.BT.3.1]` — the generator's
+        # `A.1` / `T.M.BT.3.1` / `M.BT.3.1` spellings resolve to nothing.
+        lit = re.sub(r"^A\.(\d+)$", r"A\1.1", lit)
+        lit = re.sub(r"^(?:T\.)?M\.(BT\.[0-9]+\.[0-9]+)$", r"T.\1", lit)
+        out.setdefault(r["row"], []).append(lit)
     return out
 
-
 def strip_binder(tex: str) -> str:
-    """Cut a leading `\forall ... : sort,` (rewritten form) or `\forall ... :`
-    (untyped form) preamble from a conjunct, leaving the body."""
-    m = re.match(r"^\\(?:forall|exists)\b.*?:\s*[^,]*?,\s*", tex)
-    if m:
-        return tex[m.end():]
-    return re.sub(r"^\\(?:forall|exists)\b.*?:(?=.)", "", tex, count=1)
+    """Cut a leading `\forall ... : sort,` rewritten form (cut at its colon,
+    then its bounded sort), and an untyped `\forall ... :` form (cut at the
+    first colon ONLY — a lazy `.*?` here spans a set-builder to its first
+    comma and eats the first conjuncts, measured on D.BT.0.7)."""
+    if not re.match(r"^\\(?:forall|exists!?)\b", tex):
+        return tex
+    tex = re.sub(r"^\\(?:forall|exists!?)\b[^:]*:", "", tex, count=1)
+    tex = re.sub(r"^\s*[^,]{0,60},\s*", "", tex, count=1)
+    return tex
 
 # ---------------------------------------------------------------- normalization
 
-SIZING = re.compile(r"\\(?:bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr|left|right)\b")
+SIZING = re.compile(r"\\(?:bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr|left|right|Big|big)\b")
 SPACE = re.compile(r"\\(?:;|,|!|:)\b|\\quad\b|\\qquad\b")
 TEXT = re.compile(r"\\text\{([^{}]*)\}")
 
@@ -89,9 +110,7 @@ IN_BINDER = re.compile(
 def rewrite_in_binders(tex: str) -> str:
     """The corpus types its binders with `\in` (`\forall t,s \in \tau :`),
     the engine's format with `:` (`\forall t,s : \tau,`). Rewrite the binder
-    separator; membership `\in` inside bodies is untouched. A parenthesised
-    var list (`\forall (p,q) \in S :`) is a pair; the engine's binders are
-    atom vars, so the pair splits into its names."""
+    separator; membership `\in` inside bodies is untouched."""
     tex = re.sub(r"(\\forall|\\exists!?)\s+\(([A-Za-z][A-Za-z,]*?)\)\s+\\in\s+",
                  r"\1 \2 \\in ", tex)
     while True:
@@ -104,16 +123,32 @@ def rewrite_in_binders(tex: str) -> str:
 def normalize(tex: str) -> str:
     """Strip LaTeX scaffolding that carries no mathematical content."""
     tex = SIZING.sub("", tex)
-    tex = SPACE.sub(" ", tex)
     tex = TEXT.sub(r"\1", tex)
+    # THIN-SPACE PRODUCTS the generator writes with `\,`: `s_1(e)\,\partial e` and
+    # `d\mu_\star \, d\mu_\star` are multiplications — a `\cdot` keeps the row in
+    # the engine's grammar (no juxtaposition).
+    tex = re.sub(r"(?<=[a-z)\]])\s*\\,\s*(?=\\|[a-z]|\d)", lambda m: " \\cdot ", tex)
+    tex = SPACE.sub(" ", tex)
+    tex = re.sub(r"\\tfrac|\\dfrac", r"\\frac", tex)
+    tex = tex.replace("{}^+", "^+")           # the tick: `{}^+t` -> `^+t` (the engine's lexer has no empty braces)
     tex = tex.replace(r"\exists!\,", r"\exists! ")
     tex = tex.replace(r"\vert{}", "|").replace(r"\Vert{}", r"\Vert")
-    tex = tex.replace("iy", r"i \cdot y")  # the complex product `iy`
+    tex = tex.replace("iy", r"i \cdot y")     # the complex product `iy`
+    # IMPLICIT PRODUCTS THE GENERATOR WRITES WITHOUT A SIGN: `p(c - b)` and
+    # `(1 - p)(d - b)` and `(k+1) 2^k` are multiplications, and the engine's
+    # grammar has no juxtaposition — the row would read as "not a proof row".
+    tex = re.sub(r"\)\s*\(", lambda m: ") \\cdot (", tex)
+    tex = re.sub(r"\)\s*(?=[0-9])", lambda m: ") \\cdot ", tex)
+    tex = re.sub(r"(?<![A-Za-z\\])([a-z])(?=\s*\()",
+                 lambda m: m.group(1) + " \\cdot ", tex)
     tex = rewrite_in_binders(tex)
     return re.sub(r"\s+", " ", tex).strip()
 
 def strip_outer_pair(tex: str) -> str:
-    """Remove ONE outer paren/bracket pair wherever its close sits."""
+    """Remove the first outer paren/bracket pair when its inner is a CLAUSE —
+    the pair closes at the very end, or the inner carries a defining sign.
+    A tuple-headed lhs like `(G_1, s_1) \sim_\partial (G_2, s_2)` must NOT lose
+    its first pair, and a wrapper `(...all conjuncts...) \wedge tail` must."""
     if not tex.startswith(("(", "[")):
         return tex
     open_ch, close_ch = tex[0], ")" if tex[0] == "(" else "]"
@@ -124,33 +159,210 @@ def strip_outer_pair(tex: str) -> str:
         elif ch == close_ch:
             depth -= 1
             if depth == 0:
-                return tex[1:i] + tex[i + 1:]
+                inner = tex[1:i]
+                if i == len(tex) - 1 or re.search(r":=|:\s*\\iff|\\iff|=",
+                                                  inner):
+                    return tex[1:i] + tex[i + 1:]
+                return tex
     return tex
 
+# ---------------------------------------------------------------- tokens
+
+# A glyph token as the corpus writes it: a control word with its sub/superscript
+# attachments (so `\infty_{\mathfrak{E}}` and `\sim_{\mathbb{Z}}` are ONE token)
+# and — for font commands — its brace group (`\mathcal{F}` is ONE glyph). The
+# tick `^+`, ASCII operators and single-char controls (`\|`) are tokens too.
+FONTS = {"mathcal", "mathfrak", "mathbb", "mathrm", "mathbf", "mathsf",
+         "mathtt", "mathit"}
+
+def tokens_of(tex: str) -> list:
+    out = []
+    i = 0
+    while i < len(tex):
+        c = tex[i]
+        if c == "\\":
+            m = re.match(r"\\([A-Za-z]+|[^A-Za-z])", tex[i:])
+            if not m:
+                i += 1
+                continue
+            base = m.group(1)
+            i += 1 + len(base)
+            if base == "^" and i < len(tex) and tex[i] == "+":
+                out.append("^+"); i += 1; continue
+            tok = "\\" + base
+            while True:
+                if i < len(tex) and tex[i] in "_^":
+                    j = i + 1
+                    if j < len(tex) and tex[j] == "{":
+                        depth = 1; k = j + 1
+                        while k < len(tex) and depth:
+                            if tex[k] == "{": depth += 1
+                            elif tex[k] == "}": depth -= 1
+                            k += 1
+                        tok += tex[i:k]; i = k
+                    elif j < len(tex) and tex[j] == "\\":
+                        m2 = re.match(r"\\([A-Za-z]+|[^A-Za-z])", tex[j:])
+                        if m2:
+                            tok += tex[i:j + 1 + len(m2.group(1))]
+                            i = j + 1 + len(m2.group(1))
+                        else:
+                            break
+                    elif j < len(tex) and (tex[j].isalnum()):
+                        tok += tex[i:j + 1]; i = j + 1
+                    else:
+                        break
+                elif base.isalpha() and i < len(tex) and tex[i] == "{" and base in FONTS:
+                    depth = 1; k = i + 1
+                    while k < len(tex) and depth:
+                        if tex[k] == "{": depth += 1
+                        elif tex[k] == "}": depth -= 1
+                        k += 1
+                    tok += tex[i:k]; i = k
+                else:
+                    break
+            out.append(tok)
+        elif c in "+-*/<>|":
+            out.append(c); i += 1
+        else:
+            i += 1
+    return out
+
+def head_of(lhs: str):
+    """The operator token of a conjunct's lhs: the first token that is not a
+    metavariable (a bare lowercase letter)."""
+    for t in tokens_of(lhs):
+        if re.fullmatch(r"[a-z]", t):
+            continue
+        return t
+    return "op"
+
+def find_top_op(s: str, op: str) -> int:
+    """Index of `op` at depth 0, or -1. Word tokens need non-word neighbours."""
+    depth = 0
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth = max(0, depth - 1)
+        if depth == 0 and s.startswith(op, i):
+            before = s[i - 1] if i > 0 else ""
+            after = s[i + len(op)] if i + len(op) < len(s) else ""
+            if op[:1].isalpha() and (before.isalpha() or after.isalpha()):
+                i += 1
+                continue
+            return i
+        i += 1
+    return -1
+
+def shape_line(lhs: str, op: str) -> str:
+    """The engine's glyph line for an operator: `a <op> b` infix, `<op> a`
+    prefix, else the bare operator. Tuples and instance forms collapse to the
+    shape (measured: a glyph line `t + \tau_0` declares nothing, `a + b` does)."""
+    lhs = lhs.strip()
+    p = find_top_op(lhs, op)
+    if p < 0:
+        return op
+    pre, post = lhs[:p].strip(), lhs[p + len(op):].strip()
+    if pre and post:
+        return f"a {op} b"
+    if not pre and post:
+        return f"{op} a"
+    if pre and not post:
+        return f"a {op}"
+    return op
+
+def field_for(glyph: str, taken: set) -> str:
+    """A Lean field name for a glyph token (`\infty_{\mathfrak{E}}` -> `infty_E`,
+    `^+` -> `tick`, `+` -> `plus`). Unique per run."""
+    g = glyph.strip()
+    if g == "^+":
+        base = "tick"
+    elif g == "+":
+        base = "plus"
+    elif g == "-":
+        base = "minus"
+    elif g == "*":
+        base = "star"
+    elif g == "/":
+        base = "div"
+    else:
+        base = g.lstrip("\\")
+        # inner group of a subscript/superscript: `\infty_{\mathfrak{E}}` -> `E`
+        for m in re.finditer(r"[_\^]\{([^{}]*)\}", g):
+            inner = re.sub(r"\\[A-Za-z]+", "", m.group(1)).strip("{}")
+            if inner:
+                base += "_" + inner
+        base = re.sub(r"[^A-Za-z0-9]+", "_", base).strip("_")
+        if not base:
+            base = "op"
+    if base in RESERVED:
+        base += "_"
+    if base[:1].isdigit():
+        base = "g_" + base
+    while base in taken:
+        base += "_"
+    taken.add(base)
+    return base
+
+# Exempt: the format alphabet and structural macros — never glyphs of the corpus.
+EXEMPT = {
+    "=", ":=", "\\iff", "\\leftrightarrow", "\\to", "\\rightarrow",
+    "\\longrightarrow", "\\Longrightarrow", "\\forall", "\\exists",
+    "\\ulcorner", "\\urcorner", "\\frac", "\\quad", "\\qquad",
+    "\\bigl", "\\bigr", "\\Bigl", "\\Bigr", "\\biggl", "\\biggr",
+    "\\Biggl", "\\Biggr", "\\Big", "\\big", "\\left", "\\right",
+    "\\text", "\\operatorname", "\\begin", "\\end", "\\hline", "\\label", "\\tag",
+    "\\:", "\\,", "\\!", "\\;",
+}
+CONNECTIVE = {"\\wedge", "\\vee", "\\implies"}
+RESERVED = {"end", "where", "class", "extends", "namespace", "section",
+            "variable", "variables", "def", "abbrev", "inductive", "structure",
+            "theorem", "axiom", "instance", "universe", "import", "by", "match",
+            "in", "partial", "mutual", "noncomputable", "opaque", "open",
+            "export", "include", "init", "notation", "infix", "prefix",
+            "postfix", "local", "private", "protected", "deriving", "let",
+            "fun", "with", "rec", "show", "have", "from", "open"}
+
+# ---------------------------------------------------------------- Sema → nodes
+
+def defn_lhs(c: str) -> str:
+    """A conjunct's left-hand side: the text before its defining sign
+    (`=`, `:=`, `\iff`, `:\iff`, `\leftrightarrow`, `:\leftrightarrow`)."""
+    c = strip_binder(c)
+    c = re.sub(r"\s*:=\s*|\s*:\s*\\iff\s*|\s*:\s*\\leftrightarrow\s*|\s*=\s*|\s*\\iff\s*",
+               " § ", c, count=1)
+    return c.split("§")[0]
+
 def split_sema(sema: str):
-    """Split a Sema field into conjuncts. The optional `\forall ... :` preamble
-    and ONE outer paren pair are stripped first; a top-level `\wedge` splits
-    only after the conjunct has its `:=`/`:\iff` (so `a \wedge b := ...` stays
-    whole), and inner `\wedge`s (inside `(t \le s :\iff ...)`) stay whole too."""
-    sema = sema.strip()
-    sema = strip_binder(sema)
-    sema = strip_outer_pair(sema)
+    """Split a Sema field into conjuncts. A top-level `\wedge` splits only when
+    the accumulated part is a COMPLETE CLAUSE — balanced and carrying a defining
+    sign (`=`, `:=`, `\iff`, ...) anywhere inside — so an inner `\wedge` stays
+    whole (`t \le s \wedge t \neq s`) AND an `\iff`-body's own conjunction stays
+    whole (`\mathcal{F}(G_1,s_1) \wedge \ldots = \ldots` inside a `:\iff` rhs).
+    Normalize FIRST (dropping `\bigl`/`\Bigl` wrappers), so a corpus that wraps
+    its whole Sema in `\bigl( ... \bigr)` splits into its conjuncts."""
+    sema = strip_binder(sema.strip())
     sema = normalize(sema)
-    parts, depth, cur, i, seen_op = [], 0, "", 0, False
+    sema = strip_outer_pair(sema)
+    parts, depth, cur, i, sign = [], 0, "", 0, False
     while i < len(sema):
         c = sema[i]
-        if c == "\\" and sema.startswith("\\wedge", i) and depth == 0 and seen_op:
-            parts.append(cur.strip()); cur = ""; seen_op = False
+        if c == "\\" and sema.startswith("\\wedge", i) and depth == 0 and sign:
+            parts.append(cur.strip()); cur = ""; sign = False
             i += 6; continue
-        if c in "{([": depth += 1
-        elif c in "})]": depth = max(0, depth - 1)
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth = max(0, depth - 1)
         if (sema.startswith(":=", i) or sema.startswith(":\\iff", i)
-                or sema.startswith(":\\leftrightarrow", i)):
-            seen_op = True
+                or sema.startswith(":\\leftrightarrow", i)
+                or c == "=" or sema.startswith("\\iff", i)
+                or sema.startswith("\\leftrightarrow", i)):
+            sign = True
         cur += c; i += 1
     if cur.strip(): parts.append(cur.strip())
-    # unwind each conjunct's own wrapper pair; a `\bigl(...\bigr)` group split
-    # across conjuncts leaves one unmatched paren on the edge parts
     out = []
     for p in parts:
         p = strip_outer_pair(p)
@@ -162,93 +374,201 @@ def split_sema(sema: str):
             out.append(p)
     return out
 
-def glyph_of_conjunct(conj: str):
-    """From a Sema conjunct `lhs := rhs` / `lhs :\iff rhs`, derive the glyph heads."""
-    conj = strip_binder(conj)
-    m = re.match(r"^(.*?)\s*(?::=|\s*:\s*\\iff|\s*:\s*\\leftrightarrow)\s*(.*)$", conj)
-    if not m:
-        return None
-    lhs = normalize(m.group(1))
-    if not lhs:
-        return None
-    # comma-separated glyph heads at DEPTH 0 — `(a, b) \sim (c, d)` is one head
-    heads, cur, depth = [], [], 0
-    for ch in lhs:
-        if ch == "," and depth == 0:
-            heads.append("".join(cur)); cur = []
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        cur.append(ch)
-    if cur:
-        heads.append("".join(cur))
-    return [re.sub(r"^\((.*)\)$", r"\1", h).strip() for h in heads if h.strip()]
+UNSUPPORTABLE = re.compile(r"\\begin\{|\\operatorname|\\\{|\\langle|\\rangle")
 
-def canon_sema(conjs):
-    """Join conjuncts into the engine's Sema shape: one conjunct is `lhs = rhs`;
-    several are the parenthesised `(A = B) \wedge (C = D)` multi-case form."""
+def conjunct_holdable(c: str) -> bool:
+    """Can the engine's grammar plausibly hold this conjunct? Environments,
+    set-braces and bra-kets are refused (measured: the matrix `\begin{pmatrix}`
+    and `\{ |0\rangle ... \}` bodies fail to parse)."""
+    if UNSUPPORTABLE.search(c):
+        return False
+    return True
+
+def canon_sema(conjs) -> str:
+    """The engine's Sema shape for ONE conjunct: `lhs = rhs` or `lhs \iff rhs`.
+    No outer parentheses (measured: a body that starts with `(` is refused at
+    Lex 0..0), and `\iff` links a relational definition to its body."""
     def one(c):
         c = strip_binder(c.strip())
         c = re.sub(r"\s*:=\s*", " = ", c)
         c = re.sub(r"\s*:\s*\\iff\s*", lambda m: " \\iff ", c)
         c = re.sub(r"\s*:\s*\\leftrightarrow\s*", lambda m: " \\leftrightarrow ", c)
         return normalize(c)
-    conjs = [one(c) for c in conjs]
-    if len(conjs) == 1:
-        return conjs[0]
-    return " \\wedge ".join(f"({c})" for c in conjs)
+    return one(conjs[0]) if len(conjs) == 1 else " \\wedge ".join(one(c) for c in conjs)
 
-def head_of(lhs: str) -> str:
-    """The operator of a glyph line: the first non-metavariable token."""
-    toks = re.findall(r"\\[A-Za-z]+|\^\+|[^\\A-Za-z\s{}]+", lhs)
-    for t in toks:
-        if re.fullmatch(r"[a-z]", t):
-            continue
-        return t
-    return "op"
+# ---------------------------------------------------------------- proofs
+
+def split_eqs(rhs: str):
+    """Split a chain `A = B = C` into its steps at top level (the row grammar
+    is one step per row; the tag that justifies the chain goes on every step)."""
+    steps, depth, cur, i = [], 0, [], 0
+    while i < len(rhs):
+        c = rhs[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth = max(0, depth - 1)
+        if depth == 0 and c == "=" and cur[-1:] != ["="]:
+            steps.append("".join(cur).strip()); cur = []
+            i += 1; continue
+        cur.append(c); i += 1
+    if cur: steps.append("".join(cur).strip())
+    return [s for s in steps if s]
 
 def convert_proof(proof: str, cites: dict) -> str:
-    """One aligned Latex proof into the engine's chain rows, cites from the
-    DB (row -> [literal]) rather than from the text."""
+    """One aligned Latex proof into the engine's chain rows: `&&` alignment
+    noise and inline `[\text{...}]` tags stripped, the DB's own citations
+    appended bracketed, and a chained rhs split into one row per `=` step."""
     proof = re.sub(r"\\blacksquare", "", proof)
     body = re.sub(r"^\\\[?\\begin\{aligned\}", "", proof)
     body = re.sub(r"\\end\{aligned\}\\\]?$", "", body)
-    rows = [r.strip() for r in body.split("\\\\") if r.strip()]
     out = []
-    for i, row in enumerate(rows):
-        m = re.match(r"^(.*?)&=\s*(.*?)\s*$", row)
+    first = True
+    for i, row in enumerate([r.strip() for r in body.split("\\\\") if r.strip()]):
+        m = re.match(r"^(.*?)&=\s*(.*?)$", row)
         if not m:
             continue
         lhs, rhs = m.group(1).strip(), m.group(2).strip()
-        cite = " ".join(cites.get(i, []))
-        # the row's rhs stays whole — it may itself be `a = b = c`
-        out.append(normalize(lhs))
-        out.append(f"  = {normalize(rhs)}  {cite}" if cite else f"  = {normalize(rhs)}")
+        rhs = re.split(r"\s*&&\s*", rhs, maxsplit=1)[0]
+        rhs = re.sub(r"\[\s*\\text\{[^{}]*\}\s*\]\s*$", "", rhs).strip()
+        rhs = normalize(rhs)
+        if "\\{" in rhs or "\\}" in rhs:
+            continue                      # a set-builder inside a step: the grammar cannot hold it
+        cite = cites.get(i, [])
+        tag = "[" + ", ".join(cite) + "]" if cite else ""
+        steps = split_eqs(rhs)
+        if not steps:
+            continue
+        if first:
+            out.append(normalize(lhs))    # the proof's one statement line
+            first = False
+        for s in steps:
+            out.append(f"  = {s} {tag}".rstrip())
     return "\n".join(out)
 
-# ---------------------------------------------------------------- synthesis
+# ---------------------------------------------------------------- atoms
 
-def synthesize_atoms(conn, used_tokens, skipped):
-    """Declare D.ATOM nodes for tokens the corpus writes but no D block homes."""
-    manifest = {}
-    if MANIFEST.exists():
-        manifest = json.loads(MANIFEST.read_text())
-    n = 0
-    for tok in sorted(used_tokens):
-        if tok in manifest:
-            i = manifest[tok]
+def usage_shape(tok: str, texts) -> str:
+    """Decide the glyph line shape from how the corpus writes the token:
+    between two expression sides -> infix; applied to an argument -> prefix;
+    `\| x \|` -> collector; otherwise bare."""
+    if tok == r"\|":
+        return r"\| x \|"
+    infix = 0; prefix = 0; bare = 0
+    for t in texts:
+        start = 0
+        while True:
+            p = t.find(tok, start)
+            if p < 0:
+                break
+            before = t[p - 1] if p > 0 else ""
+            after = t[p + len(tok)] if p + len(tok) < len(t) else ""
+            expr_b = bool(re.search(r"[\w}\])]", before))
+            expr_a = bool(re.search(r"[\w\{(\\]", after))
+            if expr_b and expr_a:
+                infix += 1
+            elif expr_a:
+                prefix += 1
+            else:
+                bare += 1
+            start = p + len(tok)
+    if infix >= max(prefix, bare, 1):
+        return "infix"
+    if prefix > 0:
+        return "prefix"
+    return "bare"
+
+def coverage_tokens(tex: str) -> list:
+    """The coverage scanner's view of a text (crates/build/src/coverage.rs):
+    a control keeps a brace sub/superscript only when it has no whitespace
+    (`\infty_{\mathfrak{E}}` yes, `\bigvee_{t \in \tau}` no), drops a bare
+    digit/letter attach (`\Phi_0` -> `\Phi`), and attaches ONE direct braced
+    group (`\frac{\pi}{4}` -> `\frac{\pi}`)."""
+    out = []
+    i = 0
+    while i < len(tex):
+        c = tex[i]
+        if c == "\\":
+            m = re.match(r"\\([A-Za-z]+|[^A-Za-z])", tex[i:])
+            if not m:
+                i += 1; continue
+            base = m.group(1)
+            i += 1 + len(base)
+            tok = "\\" + base
+            while i < len(tex) and tex[i] in "_^" and i + 1 < len(tex) and tex[i + 1] == "{":
+                j = i; depth = 1; k = j + 2
+                while k < len(tex) and depth:
+                    if tex[k] == "{": depth += 1
+                    elif tex[k] == "}": depth -= 1
+                    k += 1
+                if not re.search(r"\s", tex[j + 2:k - 1]):
+                    tok += tex[j:k]
+                i = k
+            j = i
+            while j < len(tex) and tex[j] == " ":
+                j += 1
+            if j < len(tex) and tex[j] == "{":
+                depth = 1; k = j + 1
+                while k < len(tex) and depth:
+                    if tex[k] == "{": depth += 1
+                    elif tex[k] == "}": depth -= 1
+                    k += 1
+                tok += tex[j:k]
+                i = k
+            else:
+                i = j
+            out.append(tok)
         else:
-            i = max(manifest.values(), default=0) + 1
-            manifest[tok] = i
-        nm = f"atom{i}"
-        p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{i:02d}_{nm}.qbit"
-        if not p.exists():
-            p.write_text(f"D.ATOM.{i:02d}. {nm}\n{tok}\n")
-            n += 1
-    MANIFEST.write_text(json.dumps(manifest, indent=1))
-    return n
+            i += 1
+    return out
+
+def synthesize_atoms(used, homed, texts, skipped, taken):
+    """Declare D.ATOM nodes for every glyph the corpus writes that no D node
+    homes: glyph line by usage shape, `Type: R.<field>` per the corpus's own
+    ground vocabulary. Mutates `taken` (the field names already used) and
+    returns {token: (field, arity)} for the ground's root class."""
+    # the coverage scanner's own tokens: `\Phi_0` reads as `\Phi`, `\frac{\pi}{4}`
+    # as `\frac{\pi}` — each such variant is a separate glyph the corpus must home
+    used = set(used)
+    for t in texts:
+        used |= set(coverage_tokens(t))
+    # every attached form may ALSO be read as its bare control (`\bigwedge_{k=1}^{6}`
+    # and `\Phi_0` both scan as the bare control in some statement) — declare the
+    # bare form too, and a glyph in a ligature (`\rho_{\circ}` needs plain `\circ`)
+    base = set()
+    for t in used:
+        m = re.match(r"\\([A-Za-z]+)", t)
+        if m:
+            base.add("\\" + m.group(1))
+    used |= base
+    missing = sorted(used - homed - EXEMPT)
+    atoms = []
+    n = 0
+    fields = {}
+    for tok in missing:
+        n += 1
+        shape = usage_shape(tok, texts)
+        if tok in CONNECTIVE:
+            role = "Role: connective\n"
+        else:
+            role = ""
+        field = field_for(tok, taken)
+        taken.add(field)
+        if shape == "infix":
+            glyph, ar = f"a {tok} b", 2
+        elif shape == "prefix":
+            glyph, ar = f"{tok} a", 1
+        elif tok == r"\|":
+            glyph, ar = r"\| x \|", 1
+        elif tok == "|":
+            glyph, ar = "| x |", 1          # the corpus's `|X|` cardinality/norm bars
+        else:
+            glyph, ar = tok, 0
+        fields[tok] = (field, ar)
+        nm = re.sub(r"\W+", "_", field)
+        p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nm}.qbit"
+        p.write_text(f"D.ATOM.{n:02d}. {nm}\n{glyph}\n{role}Type: R.{field}\n")
+    return fields
 
 # ---------------------------------------------------------------- main
 
@@ -262,42 +582,45 @@ def main():
     for d in ["Era0/Strata0/Definitions", "Era0/Strata0/Theorems", "Era0/Strata0/Axioms"]:
         (OUT / d).mkdir(parents=True)
     (OUT / "Canon.qbit").write_text("P. BT stratum\nId: bt\nLeanDir: prelude\n")
-    # THE PROJECT GROUND: the 16-name contract (the pre-migration core+HL), one
-    # file, never written by the engine. Its own vocabulary (the A1 ring cell)
-    # lands here in a later round; a corpus without one is not buildable.
-    ground = Path("/home/dsh/workspace/qubitick-engine/prelude/Qubitick/HL.lean")
-    if ground.exists():
-        gp = OUT / "prelude/Qubitick"
-        gp.mkdir(parents=True, exist_ok=True)
-        (gp / "HL.lean").write_text(ground.read_text())
+
+    used = set()
+    texts = []
+    all_fields = {}
+    blocks = conn.execute(
+        "SELECT id, kind, name FROM block ORDER BY ord"
+    ).fetchall()
+    blocks = [b for b in blocks if b["id"].startswith(("A.", "D.BT", "T.BT", "M.BT"))]
+    for b in blocks:
+        fields = {f: field_text(conn, b["id"], f) for f in block_fields(conn, b["id"])}
+        all_fields[b["id"]] = fields
+        for name in ("Stmt", "Sema", "Type", "Proof"):
+            t = fields.get(name, "")
+            if t:
+                texts.append(normalize(t))
+                used |= set(tokens_of(normalize(t)))
 
     n_def = n_thm = n_m = n_a = n_skip = 0
     skipped = []
-    used = set()          # every control token the corpus writes (for synthesis)
+    chain = []                      # (class name) per A block, in ordinal order
+    homed = set()                   # the glyph tokens the D nodes declare
+    type_homes = {}                 # token -> (field, arity) via `Type: R.<field>`
+    taken_fields = set()
 
-    blocks = conn.execute(
-        "SELECT id, kind, symbol, name, field_kind, annotation FROM block ORDER BY ord"
-    ).fetchall()
-    # THE BT STRATUM ONLY: the axioms and the BT divisions. The other strata are
-    # later ships; this translator's contract is the BT piece.
-    blocks = [b for b in blocks
-              if b["id"].startswith(("A.", "D.BT", "T.BT", "M.BT"))]
     for b in blocks:
-        bid, kind, symbol, name = b["id"], b["kind"], b["symbol"], b["name"]
-        fields = {f: field_text(conn, bid, f) for f in block_fields(conn, bid)}
-        # THE NAME IS THE ANNOTATION'S (`qubitick_annotations.md` -> block.name),
-        # never the mangled symbol; the symbol only backs the FILE name.
+        bid, kind = b["id"], b["kind"]
+        fields = all_fields[bid]
         ann_name = (b["name"] or "").strip()
-        nm = ann_name or re.sub(r"[^A-Za-z0-9_.+^<>=*-]+", "_", symbol) or bid.replace(".", "_")
+        nm = ann_name or bid.replace(".", "_")
         fname_base = re.sub(r"[^A-Za-z0-9_.+^<>=*-]+", "_", nm) or bid.replace(".", "_")
-        prose = (b["annotation"] or "").strip().replace("\n", " ")
-        prose_line = (f"{'Phys' if b['field_kind'] == 'Phys' else 'Math'}: {prose}\n"
+        prose = (fields.get("annotation") or "") .strip().replace("\n", " ")
+        prose_line = (f"{'Phys' if b.get('field_kind') == 'Phys' else 'Math'}: {prose}\n"
                       if prose else "")
         if kind == "A":
             stmt = normalize(fields.get("Stmt", ""))
             (OUT / "Era0/Strata0/Axioms" / f"A_{bid.replace('.','_')}_{fname_base}.qbit").write_text(
                 f"{bid}. {nm}\n{prose_line}Stmt: {stmt}\n")
             n_a += 1
+            chain.append(re.sub(r"[^A-Za-z0-9_]", "_", nm or "Axiom"))
         elif kind == "D":
             typ = fields.get("Type", "")
             sema = fields.get("Sema", "")
@@ -305,58 +628,57 @@ def main():
                 conj = split_sema(sema)
                 groups, order = {}, []
                 for c in conj:
-                    if r"{" in c and re.search(r"\\\{[^:]*:", c):
-                        skipped.append((bid, f"set-builder: {c[:80]}"))
-                        n_skip += 1
-                        continue
+                    if re.search(r"\\\{[^:]*:", c):
+                        skipped.append((bid, f"set-builder: {c[:80]}")); n_skip += 1; continue
                     if re.search(r"\[X\]", c):
-                        skipped.append((bid, f"quotient-ring [X]: {c[:80]}"))
-                        n_skip += 1
-                        continue
-                    gs = glyph_of_conjunct(c)
-                    if not gs:
-                        skipped.append((bid, f"no glyph in conjunct: {c[:60]}"))
-                        n_skip += 1
-                        continue
-                    head = head_of(gs[0])
-                    if head not in groups:
-                        groups[head] = []
-                        order.append(head)
-                    groups[head].append((gs, c))
+                        skipped.append((bid, f"quotient-ring [X]: {c[:80]}")); n_skip += 1; continue
+                    if not conjunct_holdable(c):
+                        skipped.append((bid, f"unsupportable: {c[:80]}")); n_skip += 1; continue
+                    op = head_of(defn_lhs(c))
+                    if not op:
+                        skipped.append((bid, f"no glyph in conjunct: {c[:60]}")); n_skip += 1; continue
+                    if op not in groups:
+                        groups[op] = []
+                        order.append(op)
+                    groups[op].append(c)
                 sub_n = 1
-                for gi, head in enumerate(order):
-                    entries = groups[head]
-                    if len(entries) == 1:
-                        gs, c = entries[0]
-                        body = "".join(f"{g}\n" for g in gs)
-                        body += f"{prose_line}Sema: {canon_sema([c])}\n"
-                        nm2 = nm
-                        for j, extra in enumerate(gs[1:], start=1):
-                            en = re.sub(r"[^A-Za-z0-9_.+^<>=*]+", "", extra) or f"x{j}"
-                            fname2 = f"{bid.replace('.','_')}.{1000 + j}_{fname_base}.qbit"
-                            (OUT / "Era0/Strata0/Definitions" / fname2).write_text(
-                                f"{bid}.{1000 + j}. {nm} ({en})\n{extra}\n{prose_line}{body.split(chr(10), 1)[1].lstrip()}")
-                            n_def += 1
-                    else:
-                        gs = entries[0][0]
-                        head_glyph = next((g for g in gs if head_of(g) == head), gs[0])
-                        body = f"{head_glyph}\n"
-                        body += f"{prose_line}Sema: {canon_sema([c for (_, c) in entries])}\n"
-                        nm2 = nm
+                for gi, op in enumerate(order):
+                    entries = groups[op]
+                    headlhs = defn_lhs(entries[0])
+                    glyph = shape_line(headlhs, op)
+                    nm2 = nm
+                    if len(order) > 1:
+                        hc = op.replace("\\", "").replace("{", "").replace("}", "").strip()
+                        nm2 = f"{nm} ({hc})"
                     sub = "" if gi == 0 else f".{sub_n}"
                     sub_n += 1
-                    fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
-                    # sub-nodes disambiguate by their head; the block's own node
-                    # keeps the plain annotation name
-                    if sub and nm2 == nm:
-                        hc = head.replace("\\", "").replace("{", "").replace("}", "").strip()
-                        nm2 = f"{nm} ({hc})" 
-                    (OUT / "Era0/Strata0/Definitions" / fname).write_text(
-                        f"{bid}{sub}. {nm2}\n{prose_line}{body}")
-                    n_def += 1
+                    if len(entries) > 1:
+                        # multi-case: the engine cannot render the body —
+                        # declare the glyph with `Type:` (measured)
+                        field = field_for(op, taken_fields)
+                        taken_fields.add(field)
+                        if find_top_op(glyph, op) >= 0 and glyph.startswith("a "):
+                            ar = 2
+                        elif find_top_op(glyph, op) == 0:
+                            ar = 1
+                        else:
+                            ar = 0
+                        type_homes[op] = (field, ar)
+                        fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
+                        (OUT / "Era0/Strata0/Definitions" / fname).write_text(
+                            f"{bid}{sub}. {nm2}\n{glyph}\n{prose_line}Type: R.{field}\n")
+                        homed.add(op)
+                        n_def += 1
+                    else:
+                        body = canon_sema([entries[0]])
+                        fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
+                        (OUT / "Era0/Strata0/Definitions" / fname).write_text(
+                            f"{bid}{sub}. {nm2}\n{glyph}\n{prose_line}Sema: {body}\n")
+                        homed.add(op)
+                        n_def += 1
             elif typ:
                 (OUT / "Era0/Strata0/Definitions" / f"{bid.replace('.','_')}_{fname_base}.qbit").write_text(
-                    f"{bid}. {nm}\n{prose_line}Type: {typ}\n")
+                    f"{bid}. {nm}\n{prose_line}Type: {normalize(typ)}\n")
                 n_def += 1
             else:
                 skipped.append((bid, "no Sema and no Type"))
@@ -371,12 +693,39 @@ def main():
             stmt = normalize(fields.get("Stmt", ""))
             proof = convert_proof(fields.get("Proof", ""), proof_cites(conn, bid))
             doi = fields.get("DOI", "")
-            (OUT / "Era0/Strata0/Definitions" / f"M_{bid.replace('.','_')}_{fname_base}.qbit").write_text(
-                f"{bid}. {nm}\n{prose_line}Stmt: {stmt}\nProof:\n{proof}\nDOI: {doi}\n")
+            body = f"{bid}. {nm}\n{prose_line}Stmt: {stmt}\n"
+            if proof.strip():
+                body += f"Proof:\n{proof}\n"
+            body += f"DOI: {doi}\n"
+            (OUT / "Era0/Strata0/Definitions" / f"M_{bid.replace('.','_')}_{fname_base}.qbit").write_text(body)
             n_m += 1
 
-    print(f"D: {n_def}  T: {n_thm}  M: {n_m}  A: {n_a}  skipped: {n_skip}")
-    print("skipped sample:", skipped[:10])
+    # ---- the atoms: every token the corpus writes that nothing homes ----
+    fields = synthesize_atoms(used, homed, texts, skipped, taken_fields)
+    for tok, home in type_homes.items():
+        fields[tok] = home
+    print(f"atoms: {len(fields)}")
+
+    # ---- the corpus's own ground: contract + the Type:-homed vocabulary + the chain ----
+    contract = Path("/home/dsh/workspace/qubitick-engine/prelude/Qubitick/HL.lean")
+    gp = OUT / "prelude/Qubitick"
+    gp.mkdir(parents=True, exist_ok=True)
+    with (gp / "HL.lean").open("w") as f:
+        f.write(contract.read_text())
+        f.write("\n\n-- ── the corpus's own vocabulary (this project's, not the engine's) ──\n")
+        f.write("universe u\n\n")
+        f.write("class ISA where\n")
+        for tok, (field, ar) in sorted(fields.items(), key=lambda kv: kv[1][0]):
+            args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
+            f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+        f.write("\n")
+        prev = "ISA"
+        for cname in chain:
+            f.write(f"class {cname} extends {prev} where\n\n")
+            prev = cname
+
+    print(f"D: {n_def}  T: {n_thm}  M: {n_m}  A: {n_a}  skipped: {n_skip}  atoms: {len(fields)}")
+    print("skipped sample:", skipped[:12])
 
 if __name__ == "__main__":
     main()
