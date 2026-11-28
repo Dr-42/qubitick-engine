@@ -185,3 +185,10 @@ pre.code{margin:0;padding:12px;font:400 11px/1.55 var(--font-mono);color:var(--i
 .verify-sec h4{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim)}
 .verify-sec h4 button{margin-left:auto;font-size:11px;background:transparent;border:1px solid var(--line);color:var(--dim);border-radius:4px;cursor:pointer}
 .verify-sec .diag-row.ok .sev{color:var(--ok,#2f9e6e)}
+
+/* ---- corpus data source pane ---- */
+.corpus{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:12px}
+.corpus button{margin-left:auto;background:transparent;border:1px solid var(--line);color:var(--dim);border-radius:4px;cursor:pointer}
+.corpus .err{color:var(--amber)}
+.corpus b{color:var(--ink)}
+.corpus i{color:var(--dim);font-style:normal}

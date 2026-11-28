@@ -85,6 +85,9 @@
     },
     "verify1": {
       "kind": "verify"
+    },
+    "corpus1": {
+      "kind": "corpus"
     }
   },
   "roots": [
@@ -109,6 +112,9 @@
               },
               {
                 "pane": "tree1"
+              },
+              {
+                "pane": "corpus1"
               }
             ],
             "active": 0

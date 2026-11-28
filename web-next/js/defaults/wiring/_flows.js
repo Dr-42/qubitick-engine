@@ -132,13 +132,49 @@ export function flowsData(ws) {
   const nodes = pane('nodes');
   const graph = pane('graph');
   const stats = pane('stats');
+  const corpus = pane('corpus');
   const editor = pane('editor');
   const newNode = pane('new-node');
   const symbolAdd = pane('symbol-add');
 
+  /* THE CORPUS PANE OWNS THE FETCH; THE WIRES CARRY IT. A corpus tile (the
+     swap) serves the active project's files, graph, stats and symbols on its
+     out-ports; when the tile is present the streams arrive through REAL wires
+     (`corpus.out.graph -> graph.in.graphData`, ...). Without it, the legacy
+     path pushes the endpoint answers into the input ports directly, so a
+     custom layout that deleted the tile still works. */
+  if (corpus && corpus.out && corpus.out.graph && graph && graph.in && graph.in.graphData) {
+    wire(corpus.out.graph, graph.in.graphData);
+    if (tree && tree.in && tree.in.files && corpus.out.files) wire(corpus.out.files, tree.in.files);
+    if (stats && stats.in && stats.in.stats && corpus.out.stats) wire(corpus.out.stats, stats.in.stats);
+    if (nodes && nodes.in && nodes.in.corpus) {
+      wire(corpus.out.graph, nodes.in.corpus, {
+        map: (g) => ({
+          nodes: (g && g.nodes || []).map((n, i) => {
+            const id = n && (n.id ?? n.path ?? (i + 1));
+            return {
+              data: {
+                id: String(id),
+                label: n && n.label ? n.label : String(id),
+                type: n && n.type ? n.type : '',
+                file: n && n.file ? n.file : '',
+                era: n && n.stratum !== undefined ? String(n.stratum) : '',
+                level: n && n.level ? String(n.level) : '',
+              },
+            };
+          }),
+          edges: [],
+        }),
+      });
+    }
+  }
+
   async function refreshData() {
     if (!endpoint) return;
     try {
+      if (corpus && corpus.call && corpus.call.reload && corpus.call.reload.invoke) {
+        await corpus.call.reload.invoke({});
+      }
       let fileCount = 0;
       // files.list -> corpus file paths (used by the tree pane)
       const filesEp = endpoint('files.list');
@@ -146,12 +182,12 @@ export function flowsData(ws) {
         const files = await filesEp.call.invoke.invoke({});
         const list = files && Array.isArray(files.files) ? files.files : (Array.isArray(files) ? files : []);
         fileCount = list.length;
-        if (tree && tree.in && tree.in.files && tree.in.files.set) tree.in.files.set(list);
+        if (!corpus && tree && tree.in && tree.in.files && tree.in.files.set) tree.in.files.set(list);
       }
       // graph.get -> structured nodes {id,type,stratum,label}; the nodes pane
       // expects {data:{id,label,type,era,level}}.
       const graphEp = endpoint('graph.get');
-      if (graphEp && graphEp.call && graphEp.call.invoke && graphEp.call.invoke.invoke) {
+      if (!corpus && graphEp && graphEp.call && graphEp.call.invoke && graphEp.call.invoke.invoke) {
         const g = await graphEp.call.invoke.invoke({});
         const gdata = g && g.graph ? g.graph : (g || {});
         const rawNodes = Array.isArray(gdata.nodes) ? gdata.nodes : [];
@@ -168,19 +204,19 @@ export function flowsData(ws) {
             },
           };
         });
-        if (nodes && nodes.in && nodes.in.corpus && nodes.in.corpus.set) {
+        if (!corpus && nodes && nodes.in && nodes.in.corpus && nodes.in.corpus.set) {
           nodes.in.corpus.set({ nodes: corpusNodes, edges: [] });
         }
-        if (graph && graph.in && graph.in.graphData && graph.in.graphData.set) {
+        if (!corpus && graph && graph.in && graph.in.graphData && graph.in.graphData.set) {
           graph.in.graphData.set({ nodes: corpusNodes, edges: Array.isArray(gdata.edges) ? gdata.edges : [] });
         }
       }
       const statsEp = endpoint('stats.get');
-      if (statsEp && statsEp.call && statsEp.call.invoke && statsEp.call.invoke.invoke) {
+      if (!corpus && statsEp && statsEp.call && statsEp.call.invoke && statsEp.call.invoke.invoke) {
         const raw = await statsEp.call.invoke.invoke({});
         const s = raw && raw.stats ? raw.stats : (raw || {});
         const norm = { nodes: (fileCount || s.nodes) ?? '–', axioms: s.axioms ?? '–', theorems: s.theorems ?? '–', deps: s.deps ?? (s.operations ?? '–') };
-        if (stats && stats.in && stats.in.stats && stats.in.stats.set) stats.in.stats.set(norm);
+        if (!corpus && stats && stats.in && stats.in.stats && stats.in.stats.set) stats.in.stats.set(norm);
       }
     } catch {}
   }
