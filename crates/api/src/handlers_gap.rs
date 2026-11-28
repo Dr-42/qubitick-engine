@@ -258,6 +258,7 @@ pub async fn get_graph(State(state): State<Arc<AppState>>) -> Json<Value> {
             json!({
                 "id": n.id,
                 "name": n.name,
+                "label": n.name,
                 "kind": n.node_type.as_str(),
                 "godel": n.godel,
             })
