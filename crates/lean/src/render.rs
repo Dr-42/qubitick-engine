@@ -10,12 +10,13 @@ pub fn render(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
 /// (`\forall \rho : \mathcal D_1(...)`, `\exists! \sup S \in \mathbb R`); the
 /// tex is not a Lean identifier (`\`, `{`, `}` are invalid tokens there), so
 /// the LaTeX scaffolding is stripped before the name enters a lambda.
-fn lean_var(v: &str) -> String {
-    v.replace('\\', "")
-        .replace('{', "_")
-        .replace('}', "")
-        .replace('^', "_")
-        .replace('-', "_")
+pub fn lean_var(v: &str) -> String {
+    // Every character outside a Lean identifier keeps no punctuation: a whole
+    // raw STATEMENT can land here (the free-variable wrapper of a statement the
+    // corpus could not read), where `(`, `:`, `,` are as fatal as `\` was.
+    v.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '\'' { c } else { '_' })
+        .collect()
 }
 
 fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {

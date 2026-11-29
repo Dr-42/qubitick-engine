@@ -471,7 +471,14 @@ pub fn emit_theorem(
     } else {
         let binders = free
             .iter()
-            .map(|(v, t)| format!("∀ ({v} : {t}), "))
+            .map(|(v, t)| {
+                // A statement kept as raw text (`Expr::Var` of a whole line) is
+                // exactly the free-"identifier" that is not one: binding it
+                // verbatim wrote `∀ ((\exists! ... : Prop), ...)` and Lean
+                // refused the token. The same cleaning the renderer applies to
+                // every variable name keeps the wrapper a valid identifier.
+                format!("∀ ({} : {t}), ", qubitick_lean::render::lean_var(v))
+            })
             .collect::<String>();
         format!("{binders}{stmt}")
     };
