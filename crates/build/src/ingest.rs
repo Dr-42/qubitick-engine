@@ -996,7 +996,19 @@ fn derive_role(ctx: &qubitick_ctx::Ctx, src: &str, sym_id: i64) -> Option<&'stat
     let sym_at = |t: Option<&qubitick_parse::Token>| {
         matches!(t, Some(qubitick_parse::Token::Symbol(_, _)))
     };
-    if idx == 0 && toks.len() >= 3 && sym_at(toks.get(toks.len() - 2)) {
+    // The closing bar must be a bare SYMBOL in the second-to-last slot, NOT
+    // part of a mod chain: `E_1`, `T^2` (a subscript/superscript whose digit is
+    // now a declared symbol) lex as `Sym Subscript Sym Eof`, and the subscript
+    // symbol used to pass the `sym_at` test and mark the letter a collector.
+    if idx == 0
+        && toks.len() >= 3
+        && sym_at(toks.get(toks.len() - 2))
+        && !matches!(
+            toks.get(toks.len() - 3),
+            Some(qubitick_parse::Token::Subscript(_))
+                | Some(qubitick_parse::Token::Superscript(_))
+        )
+    {
         return Some("collector");
     }
     // An APPLICATION glyph (`f(x)`, `\mathfrak{L}(t)`) applies via parentheses; its

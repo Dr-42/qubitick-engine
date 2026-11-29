@@ -983,6 +983,25 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
         if m:
             base.add("\\" + m.group(1))
     used |= base
+    # FUNCTION LETTERS: the corpus applies BARE CAPITALS to arguments
+    # (`C(p,q)`, `O(n)`, `P(z)`, `S(\sigma_\mu \otimes \sigma_\nu)`) and writes
+    # BARE NUMERALS (`P(z) = 0`, `C(p,q) = 1`, `\frac{1}{4}`, `2^{n+1}`) —
+    # `tokens_of` swallows bare letters and digits, so they never entered
+    # `used`. A letter followed by `(` is a function head, not a metavariable;
+    # declaring letters and digit runs lets the lexer resolve them as symbols
+    # and the parser read the applications (and the coverage scan a homed
+    # glyph for every token a statement writes).
+    for t in list(texts):
+        for mm in re.finditer(r"([0-9]+)\^([a-zA-Z_]|\{[^{}]*\})|([A-Z])\s*\(|([0-9]+)", t):
+            if mm.group(1):
+                # a numeral POWER (`2^k`, `2^{n+1}`): the lexer joins the mod
+                # into one tex when the full spelling is registered — declare
+                # it as the single symbol the corpus reads.
+                g = mm.group(1) + "^" + mm.group(2)
+            else:
+                g = mm.group(3) or mm.group(4)
+            if g not in homed and g not in EXEMPT:
+                used.add(g)
     missing = sorted(used - homed - EXEMPT)
     # the BARE base of every homed token is itself a glyph the statements can
     # write (`\Omega_N` homed, `\Omega` written) — atomize it separately
@@ -1058,12 +1077,23 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
                 glyph = r"\| x \|"
             elif tok == "|":
                 glyph = "| x |"
-            elif tok == ">":
-                # `>` is written BETWEEN two operands everywhere in the
-                # stratum (`w \ge 2 > 1`, `\ln 2 > 0`, `\exists m > 0`); the
+            elif tok == r"\operatorname{im}":
+                # `\operatorname{im} T` is written with a space (M_BT_3_1);
+                # the adjacency scan read the spaces as bare, like `\deg P`.
+                glyph = r"\operatorname{im} a"
+                fields[tok] = (field, 1)
+            elif tok == r"\deg":
+                # `\deg P` is written everywhere with a space (`( \deg P \ge
+                # 1`); the adjacency scan reads the spaces as bare. Declare the
+                # prefix form explicitly so the application parses.
+                glyph = r"\deg a"
+                fields[tok] = (field, 1)
+            elif tok in (">", "<"):
+                # `>`/`<` are written BETWEEN two operands everywhere in the
+                # stratum (`w \ge 2 > 1`, `\ln 2 > 0`, `\dim V < \aleph_0`); the
                 # spaced-adjacency scan sees `2 > 1` as bare and would declare
                 # a prefix `> a` that refuses the infix reading in the fold.
-                glyph = "a > b"
+                glyph = f"a {tok} b"
                 fields[tok] = (field, 2)
         p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nm}.qbit"
         p.write_text(f"D.ATOM.{n:02d}. {nm}\n{glyph}\n{role}Type: R.{field}\n")

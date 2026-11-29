@@ -50,10 +50,9 @@ fn scan_bt_corpus_statements() {
         eprintln!("  VAR {}: {one}", f.split('/').last().unwrap_or(f));
     }
     // THE COUNT IS A FENCE, not a goal: these statements fall back to raw text
-    // while their roots stand (the `\forall p,q \in (V \times V)...` sort
-    // compounds, set-brace rows, `\{...\}`-tokens, bare multi-letter idents
-    // like `gA`/`XY`, and the M-statement double-colon binders that remain).
-    // Each translate/parser root fixed LOWERS the fence; the build's 0-error
-    // goal tracks the same list.
-    assert!(vars <= 21, "{} var-fallback statements (fence: 21)", vars);
+    // while their roots stand (modded-numeral powers `2^{n+1}`, set-brace
+    // rows, `{...\}-tokens, and the remaining sort compounds). Each
+    // translate/parser root fixed LOWERS the fence; the build's 0-error goal
+    // tracks the same list.
+    assert!(vars <= 16, "{} var-fallback statements (fence: 16)", vars);
 }

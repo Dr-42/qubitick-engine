@@ -515,6 +515,21 @@ pub fn lex(src: &str, ctx: &Ctx) -> Result<Vec<Token>, LexError> {
                 // absorbed into the word so a DECLARED tex matches as a whole and
                 // a single letter stays a metavariable either way.
                 if !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) {
+                    // A bare numeral is a symbol; a MODDED numeral (`2^k`,
+                    // `2^{n+1}`) is one symbol too when its full tex is
+                    // registered (the corpus declares the powers it writes),
+                    // absorbed like the ident path's defined names (`t_x`,
+                    // `D_\tau`). Otherwise the mods stay structural tokens.
+                    let mut tex = word.clone();
+                    let after_word = i;
+                    absorb_mods(&mut tex, bytes, &mut i, n);
+                    if i != after_word {
+                        if ctx.by_tex(&tex).is_some() {
+                            resolve_symbol(&mut tokens, &tex, start, i, ctx)?;
+                            continue;
+                        }
+                        i = after_word;
+                    }
                     resolve_symbol(&mut tokens, &word, start, i, ctx)?;
                     continue;
                 }

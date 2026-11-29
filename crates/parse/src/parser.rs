@@ -181,6 +181,16 @@ fn bigop_binder_spec(ctx: &Ctx, id: u32) -> Option<(Vec<String>, Option<String>,
         }
         return Some((vars, None, BinderKind::Limit));
     }
+    // Form 3: `_{ var = lo }` — a RANGE sum (`\sum_{k=1}^{n}`,
+    // `\bigwedge_{k=1}^{6}`): the bound variable is the leading identifier
+    // and the range bounds are structural.
+    if let Some((vars_part, _lo)) = inner.split_once('=') {
+        let vars = ids_of(vars_part);
+        if vars.is_empty() {
+            return None;
+        }
+        return Some((vars, None, BinderKind::Integral));
+    }
     None
 }
 
@@ -205,6 +215,20 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
                 }
                 let (args, next) = parse_arg_list(tokens, next + 1, ctx)?;
                 return Ok((StructExpr::Application(ac, args), next));
+            }
+            // A BRACKET-indexed head: `\mathbb{C}[X]` (the polynomial ring,
+            // written as the sort of `\forall P : \mathbb{C}[X], ...`) applies
+            // its bracket contents to the symbol. A bare `[ ... ]` still opens
+            // a group/vector at expression start — this arm only fires when a
+            // SYMBOL head precedes the bracket.
+            if matches!(tokens.get(next), Some(Token::LBracket(_))) {
+                let (els, after) = parse_bracket_list(tokens, next + 1, ctx)?;
+                let arg = if els.len() == 1 {
+                    els.into_iter().next().unwrap()
+                } else {
+                    StructExpr::Vector(els)
+                };
+                return Ok((StructExpr::Application(ac, vec![arg]), after));
             }
             // A braced-ARGUMENT macro head: the lexer classified the command by a
             // structural count of consecutive `{…}` groups (≥2 ⇒ args), so it left
@@ -236,8 +260,12 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
             // decision whether it binds comes from the DB D-block elab (`Binder`)
             // when recorded; otherwise the structural probe applies.
             let is_db_binder = ctx.elab_rule_of(*id as i64) == Some("Binder");
+            // The structural probe is the authority for whether a modified
+            // operator binds: an `Identity`-elab row still carries a BINDER
+            // SUBSCRIPT (`\bigwedge_{k=1}^{6}`, `\sum_{k=1}^{n}`), and the
+            // corpus registers those as plain Identity stubs.
             if starts_operand(tokens.get(next))
-                && (is_db_binder || ctx.elab_rule_of(*id as i64).is_none())
+                && (is_db_binder || { bigop_binder_spec(ctx, *id).is_some() })
                 && let Some((vars, sort_tex, kind)) = bigop_binder_spec(ctx, *id)
             {
                 let ty = match sort_tex {
@@ -495,9 +523,19 @@ fn parse_binder(
         // statement's proposition is then the binder over the trivial body
         // (`∃! x ∈ A` reads as `∃! x ∈ A, True`), which keeps the statement
         // parseable rather than collapsing the WHOLE statement to a raw `Var`.
-        Err(_) if matches!(tokens.get(pos), None | Some(Token::RParen(_))) => {
-            // leave the `)` (if any) for the caller; a bare end consumes nothing
-            let next = if matches!(tokens.get(pos), Some(Token::RParen(_))) {
+        Err(_) if matches!(
+            tokens.get(pos),
+            None | Some(Token::RParen(_)) | Some(Token::Eof(_))
+        ) => {
+            // leave the `)` (if any) for the caller; a bare end consumes nothing.
+            // The lexer ends every input with an Eof TOKEN, so "end of input"
+            // is `Some(Eof)`, not `None` — without the Eof arm the trivial-body
+            // fallback was dead for any binder whose sort consumed the input.
+            let next = if matches!(
+                tokens.get(pos),
+                Some(Token::RParen(_)) | Some(Token::Eof(_))
+            ) {
+                // leave the `)` or the trailing Eof for the caller
                 pos
             } else {
                 tokens.len()
@@ -1035,6 +1073,7 @@ fn fold_infix(
     let mut pos = pos;
     while let Some(Token::Symbol(id, _)) = tokens.get(pos) {
         let id = *id;
+
         if is_sym_pair_glyph(ctx, id) {
             // An unmatched closing norm bar terminates this term; the caller decides
             // whether to consume it as a closing delimiter.
@@ -1102,7 +1141,14 @@ fn fold_infix(
                     | Some(Token::Exists(_))
             ) || matches!(tokens.get(pos + 1), Some(Token::Symbol(id2, _))
                 if !ctx.by_id(*id2 as i64).is_some_and(|r| ctx.is_declared(&r.tex)));
-            if operand_follows {
+            if operand_follows
+                || !matches!(lhs, StructExpr::Sym(_) | StructExpr::Application(..))
+            {
+                // An undeclared glyph is an ARGUMENT only after a symbol-headed
+                // operand (`\ln 2`). After a Var or group it is an OPERATOR
+                // (`z \in X` in a context that has not resolved `\in` yet —
+                // the early ingest passes parse with a partial symbol table):
+                // refusing keeps the fake `Apply(0, [op])` out of the ledger.
                 require_declared_operator(ctx, id, pos)?;
             }
             let (arg, next) = parse_atom(tokens, pos, ctx)?;

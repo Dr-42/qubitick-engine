@@ -442,8 +442,16 @@ fn field_has_odd_symbols(ctx: &qubitick_ctx::Ctx, leaf: &qubitick_model::Expr) -
             tex,
             Some(
                 r"|" | r"\langle_{\Delta}" | r"\aleph_0" | r"\mathfrak{E}_{<\omega}"
-                    | r"\mathbb{E}_{<\omega}" | r"\tau_0"
-                    | r"\infty_{\mathfrak{E}}"
+                    | r"\mathbb{E}_{<\omega}" | r"\tau_0" | r"\infty_{\mathfrak{E}}"
+                    // Newly parseable axiom statements (A_A_2's
+                    // `C(p,q) = 1 \cdot \mathfrak q` with its constraint sort,
+                    // A_A_6's collection) name corpus ATOM stubs whose shapes
+                    // the ground's stub fields do not carry (`\in` renders a
+                    // nullary `in_`, `\setminus`/`\times` bare, `C_{\mathfrak
+                    // q}` with the letter-head atom): the class body cannot
+                    // type them, so the leaf stays out of the ground.
+                    | r"\in" | r"\setminus" | r"\times" | r"C_{\mathfrak{q}}"
+                    | r"\mathcal{U}_\odot" | r"\mathfrak{L}_\odot"
             )
         );
         if odd {
