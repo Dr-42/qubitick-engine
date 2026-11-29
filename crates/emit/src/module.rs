@@ -2725,7 +2725,14 @@ fn emit_lean_text_impl(
             continue;
         };
         for (k, stmt) in a.statements.iter().enumerate() {
-            rules.insert(entry.id, (k + 1) as u32, entry.offset + k, stmt.clone());
+            // A CONJUNCTIVE statement is several laws on one line: the corpus
+            // cites whole-axiom lines (`[A1.1]` for every law of A.1's first
+            // statement), so each equation leaf registers as its own rule under
+            // the SAME citation — the same split `cite_rules` makes for the row
+            // check, or the emitter's justifier cannot apply any of the laws.
+            for leaf in qubitick_rewrite::rules::equation_leaves(ctx, stmt) {
+                rules.insert(entry.id, (k + 1) as u32, entry.offset + k, leaf.clone());
+            }
         }
     }
     // Definitions are citable too: a step that IS the unfolding is closed by

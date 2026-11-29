@@ -173,6 +173,49 @@ fn key_is_definition(key: &CiteKey) -> bool {
     matches!(key, CiteKey::Definition { .. })
 }
 
+/// The equation LEAVES of a statement: every kernel equality reachable through
+/// the conjunction/binder structure, in order. A conjunctive axiom or theorem is
+/// several laws on one line, and a chain row citing the line may rewrite with ANY
+/// of them — and with several in sequence (`(a \cap a) \Delta (a \cap a) =
+/// \emptyset` needs `a \cap a = a` THEN `a \Delta a = \emptyset`).
+pub fn equation_leaves(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> Vec<qubitick_model::Expr> {
+    use qubitick_model::Expr as E;
+    match e {
+        E::Binder(_, binders, body) => {
+            let mut out = equation_leaves(ctx, body);
+            for leaf in out.iter_mut() {
+                *leaf = E::Binder(
+                    qubitick_model::BinderKind::Forall,
+                    binders.clone(),
+                    Box::new(leaf.clone()),
+                );
+            }
+            out
+        }
+        E::Apply(h, args) if h.primary == qubitick_model::EQ_SYM && args.len() == 2 => {
+            vec![e.clone()]
+        }
+        E::Apply(h, args) if args.len() == 2 && is_implication(ctx, h.primary) => {
+            equation_leaves(ctx, &args[1])
+        }
+        E::Apply(_, args) if args.len() == 2 => {
+            let mut out = equation_leaves(ctx, &args[0]);
+            out.extend(equation_leaves(ctx, &args[1]));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the glyph tex is one of the implication spellings the corpus writes
+/// (`\implies`, `\Rightarrow`, `\longrightarrow`). Matched by tex, not id: the
+/// same glyph may resolve to different ids across regenerations.
+fn is_implication(ctx: &qubitick_ctx::Ctx, id: u32) -> bool {
+    ctx.by_id(id as i64).is_some_and(|r| {
+        matches!(r.tex.as_str(), r"\implies" | r"\Rightarrow" | r"\longrightarrow")
+    })
+}
+
 /// Whether a key names a theorem.
 fn key_is_theorem(key: &CiteKey) -> bool {
     matches!(key, CiteKey::Theorem { .. })

@@ -141,6 +141,15 @@ def rewrite_langle(tex: str) -> str:
             i = q + 7
     return "".join(out)
 
+def conn_role(op: str) -> str:
+    """The `Role: connective` a conjunctive glyph needs: a `\wedge`/`\vee`/
+    `\implies` homed by a Sema D-block has no atom to carry the role, and a
+    statement-level `X = Y \wedge Z` then folded the whole chain into the
+    equality's rhs (role-infix `\wedge` at level 0), burying the `:=` in
+    `\mathfrak{E}_{<\omega} := \langle_{\Delta}(\mathbb{E}) \wedge ...` (A.1's
+    every leaf was one giant equation)."""
+    return "Role: connective\n" if op in CONNECTIVE else ""
+
 def rewrite_typed(tex: str) -> str:
     """A statement-level TYPE ANNOTATION (`\pi : \mathbb{E} \to (\mathbb{V} \times
     \mathbb{V}) \setminus \Delta_{\mathbb{V}}`, A.1; `\mathcal{R} : \tau \to
@@ -1160,7 +1169,8 @@ def main():
                         type_homes[op] = (field, ar)
                         fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
                         (OUT / "Era0/Strata0/Definitions" / fname).write_text(
-                            f"{bid}{sub}. {nm2}\n{glyph}\n{prose_line}Type: R.{field}\n")
+                            f"{bid}{sub}. {nm2}\n{glyph}\n{conn_role(op)}"
+                            f"{prose_line}Type: R.{field}\n")
                         homed.add(op)
                         n_def += 1
                         if sub == "":
@@ -1169,7 +1179,8 @@ def main():
                         body = canon_sema([entries[0]])
                         fname = f"{bid.replace('.','_')}{sub.replace('.','_')}_{fname_base}.qbit"
                         (OUT / "Era0/Strata0/Definitions" / fname).write_text(
-                            f"{bid}{sub}. {nm2}\n{glyph}\n{prose_line}Sema: {body}\n")
+                            f"{bid}{sub}. {nm2}\n{glyph}\n{conn_role(op)}"
+                            f"{prose_line}Sema: {body}\n")
                         homed.add(op)
                         n_def += 1
                         if sub == "":

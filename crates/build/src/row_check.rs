@@ -201,8 +201,7 @@ fn check_row(
             to: to.clone(),
         };
     }
-    let named: Vec<String> = selected.iter().map(|(c, _)| c.clone()).collect();
-    match qubitick_rewrite::justify::justified_by_chain(from, to, &named, &selected) {
+    match qubitick_rewrite::justify::justified_by_chain(from, to, &refs, &selected) {
         qubitick_rewrite::justify::Verdict::Yes => RowCheck {
             row,
             cite: Some(cite),

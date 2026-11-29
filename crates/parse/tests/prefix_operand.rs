@@ -39,7 +39,7 @@ fn ctx() -> qubitick_ctx::Ctx {
         vec![
             row(10, "\\mathfrak{L}", Some("prefix"), 0),
             row(11, "\\neg", Some("prefix"), 0),
-            row(12, "\\wedge", Some("infix"), 0),
+            row(12, "\\wedge", Some("connective"), 0),
             row(13, "\\Delta", Some("infix"), 0),
             row(14, "\\cap", Some("infix"), 0),
             row(15, "\\mathcal{K}", None, 0),
@@ -131,19 +131,20 @@ fn bracketed_binder_body_parses() {
 
 #[test]
 fn norms_fold_inside_infix_rhs() {
-    // `x \wedge |a| = y`: the norm on the RIGHT of an infix used to be left as a
-    // bare opener symbol, and the fold consumed the interior as an OPERATOR.
+    // `x \wedge |a| = y`: the norm on the RIGHT of a connective used to be left
+    // as a bare opener symbol, and the infix fold consumed the interior as an
+    // OPERATOR.
     let e = qubitick_parse::parse_expr(r"x \wedge |a| = y", &ctx()).unwrap();
-    let qubitick_model::Expr::Apply(eq, args) = &e else {
-        panic!("expected an equality, got {e:?}");
-    };
-    assert_eq!(eq.primary, qubitick_model::EQ_SYM);
-    let qubitick_model::Expr::Apply(conj, cargs) = &args[0] else {
-        panic!("left of = must be the conjunction: {e:?}");
+    let qubitick_model::Expr::Apply(conj, cargs) = &e else {
+        panic!("expected a conjunction at the top, got {e:?}");
     };
     assert_eq!(conj.primary, 12);
-    let qubitick_model::Expr::Apply(_norm, nargs) = &cargs[1] else {
-        panic!("right of \\wedge must be the norm: {e:?}");
+    let qubitick_model::Expr::Apply(eq, args) = &cargs[1] else {
+        panic!("right of \\wedge must be the equality: {e:?}");
+    };
+    assert_eq!(eq.primary, qubitick_model::EQ_SYM);
+    let qubitick_model::Expr::Apply(_norm, nargs) = &args[0] else {
+        panic!("left of = must be the norm: {e:?}");
     };
     assert_eq!(nargs.len(), 1);
     let qubitick_model::Expr::Var(v) = &nargs[0] else {
