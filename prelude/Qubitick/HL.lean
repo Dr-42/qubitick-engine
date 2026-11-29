@@ -48,6 +48,20 @@ unsafe axiom lcErased : Type
 /-- Marker for type dependency that has been erased by the code generator. -/
 unsafe axiom lcAny : Type
 
+-- ─── the coefficient classes: the elaborator's own machinery ───
+-- Lean's elaborator resolves an application whose head is not yet known to be a
+-- function through these classes (`fx` with a metavariable `f`). A prelude
+-- without them refuses ANY such application in an `axiom` type ('Unknown
+-- constant CoeFun') — measured on T.BT.0.4/1.4's `R.S_Xi n`. The classes are
+-- empty policy: no instances exist, so a coefficient is never actually
+-- synthesised; the elaborator merely needs the names to exist.
+class Coe (α : Sort u) (β : Sort v) where
+  coe : α → β
+class CoeFun (α : Sort u) (β : Sort v) where
+  coe : α → β
+class CoeSort (α : Sort u) (β : Sort v) where
+  coe : α → Sort v
+
 -- ─── the pair: corpus tuples (`(a, b, c)`, rendered from Vector) ───
 -- Lean's `(a, b)` notation elaborates to `Prod.mk`; a ground without the
 -- pair cannot read any module that writes one (measured: T.BT.0.2's

@@ -11,13 +11,17 @@ pub fn render(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
 /// tex is not a Lean identifier (`\`, `{`, `}` are invalid tokens there), so
 /// the LaTeX scaffolding is stripped before the name enters a lambda.
 fn lean_var(v: &str) -> String {
-    v.replace('\\', "").replace('{', "_").replace('}', "")
+    v.replace('\\', "")
+        .replace('{', "_")
+        .replace('}', "")
+        .replace('^', "_")
+        .replace('-', "_")
 }
 
 fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
     match e {
         Expr::Sym(ac) => render_atomic(ac, lean_name),
-        Expr::Var(v) => v.clone(),
+        Expr::Var(v) => lean_var(v),
         Expr::Apply(head, args) => {
             if head.primary == EQ_SYM {
                 // Equality is the target logic's built-in `=`/Eq, not a corpus
