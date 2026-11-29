@@ -218,6 +218,84 @@ fn replace_word(s: &str, word: &str, to: &str) -> String {
     out
 }
 
+
+/// Insert the carrier symbol (`𝔈`) as the FIRST argument of every applied
+/// operator: the class body then types each polymorphic application explicitly
+/// (`𝔏 (tick t)` becomes `𝔏 𝔈 (tick 𝔈 t)`, normalised to `Prop` by the word
+/// pass below).
+fn explicit_carrier_args(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> qubitick_model::Expr {
+    use qubitick_model::Expr as E;
+    let carrier = ctx
+        .symbols()
+        .find(|r| r.tex == r"\mathfrak{E}")
+        .map(|r| E::Sym(qubitick_model::AtomicComposite::new(r.id as u32)));
+    fn go(e: &E, carrier: &Option<E>, out: &mut E) {
+        match e {
+            E::Apply(h, args) => {
+                let mut new_args: Vec<E> = Vec::with_capacity(args.len() + 1);
+                if !args.is_empty() && h.primary != qubitick_model::EQ_SYM {
+                    if let Some(c) = carrier {
+                        new_args.push(c.clone());
+                    }
+                }
+                for a in args {
+                    let mut inner = a.clone();
+                    go(a, carrier, &mut inner);
+                    new_args.push(inner);
+                }
+                *out = E::Apply(h.clone(), new_args);
+            }
+            E::Binder(kind, bs, b) => {
+                let mut nb = b.clone();
+                go(b, carrier, &mut nb);
+                *out = E::Binder(*kind, bs.clone(), nb);
+            }
+            other => *out = other.clone(),
+        }
+    }
+    let mut out = e.clone();
+    go(e, &carrier, &mut out);
+    out
+}
+
+/// The lean names of every applied operator in `e` — the names that received
+/// the explicit carrier argument and therefore need the `@` mark.
+fn applied_op_names(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> Vec<String> {
+    use qubitick_model::Expr as E;
+    fn go(e: &E, ctx: &qubitick_ctx::Ctx, out: &mut Vec<String>) {
+        match e {
+            E::Apply(h, args) => {
+                if !args.is_empty() && h.primary != qubitick_model::EQ_SYM {
+                    let base = if h.primary >= 1_000_000_000 {
+                        qubitick_emit::lean_name_of(ctx, h.primary - 1_000_000_000)
+                    } else {
+                        qubitick_emit::lean_name_of(ctx, h.primary)
+                    };
+                    let name = base.strip_prefix("R.").unwrap_or(&base).to_string();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                for a in args {
+                    go(a, ctx, out);
+                }
+            }
+            E::Binder(_, bs, b) => {
+                for bd in bs {
+                    go(&bd.ty, ctx, out);
+                }
+                go(b, ctx, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    go(e, ctx, &mut out);
+    // longest first: `mathfrak_L` before `L`-prefix collisions
+    out.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    out
+}
+
 pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
     let hl = src.join("Qubitick").join("HL.lean");
     if !hl.is_file() {
@@ -267,11 +345,17 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
         let mut fields = String::new();
         let mut kept = 0usize;
         for leaf in &leaves {
+            /* EVERY POLYMORPHIC APPLICATION IS TYPED EXPLICITLY in the class
+               body: `𝔏 (tick t)` renders as `@𝔏 Prop (@tick Prop t)`, because
+               nothing there pins the `α` through a compound argument (`CoeFun`).
+               The carrier symbol renders as `Prop` after the word pass below. */
+            let alpha_leaf = explicit_carrier_args(&ctx, leaf);
+            let ops = applied_op_names(&ctx, &alpha_leaf);
             let mut line = qubitick_emit::render_axiom_field(
                 &ctx,
                 &fn_names,
                 &std::collections::HashSet::new(),
-                leaf,
+                &alpha_leaf,
                 idx + kept,
             );
             /* THE CARRIER NAMES ARE THE CLASS FIELDS' OWN: `mathfrak_E : {α : Sort u}
@@ -290,6 +374,12 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
             for c in CARRIERS {
                 line = replace_word(&line, c, "Prop");
             }
+            // The `@`-mark goes on AFTER the carrier pass: the explicit α
+            // argument rendered as `𝔈` until then.
+            for n in &ops {
+                line = line.replace(&format!("{n} Prop"), &format!("@{n} Prop"));
+            }
+            line = line.replace("@@", "@"); // never double-mark
             if line.contains(['{', '}']) {
                 continue; // defenceless against set syntax should never render one
             }

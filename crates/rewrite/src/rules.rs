@@ -443,6 +443,7 @@ fn field_has_odd_symbols(ctx: &qubitick_ctx::Ctx, leaf: &qubitick_model::Expr) -
             Some(
                 r"|" | r"\langle_{\Delta}" | r"\aleph_0" | r"\mathfrak{E}_{<\omega}"
                     | r"\mathbb{E}_{<\omega}" | r"\tau_0"
+                    | r"\infty_{\mathfrak{E}}"
             )
         );
         if odd {
@@ -543,12 +544,6 @@ pub fn ring_cell_only(ctx: &qubitick_ctx::Ctx, leaf: &qubitick_model::Expr) -> b
 /// distinct) — the predicate the ground and the table share.
 pub fn is_field_law(leaf: &qubitick_model::Expr) -> bool {
     use qubitick_model::Expr as E;
-    // A bare equation is a DEFINITIONAL fact, not a law a proof may cite: the
-    // class field for it would name nullary machinery the ground cannot type
-    // (`|𝔼| = ℵ₀` applies the two-arg bar once and elaborates `CoeFun`).
-    if !matches!(leaf, E::Binder(qubitick_model::BinderKind::Forall, _, _)) {
-        return false;
-    }
     let (_vars, body) = strip_binders(leaf);
     let E::Apply(head, args) = &body else { return false };
     if head.primary != qubitick_model::EQ_SYM || args.len() != 2 {

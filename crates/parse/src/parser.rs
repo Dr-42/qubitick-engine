@@ -276,6 +276,15 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
                 && has_top_level_comma_until(tokens, pos + 1)
             {
                 let (els, next) = parse_arg_list(tokens, pos + 1, ctx)?;
+                if els.len() == 1 {
+                    // A one-element "vector" is the inner expression: the comma
+                    // the scan saw belonged to a BINDER's body separator
+                    // (`(S \neq \emptyset \wedge \exists u : \mathbb R,
+                    // \forall x : S, x \le u)`), which parse_flat consumes, so
+                    // the arg list holds a single term. Encoding it as a Vector
+                    // rendered a Lean list literal `[x]` in term position.
+                    return Ok((els.into_iter().next().unwrap(), next));
+                }
                 return Ok((StructExpr::Vector(els), next));
             }
             let (inner, next) = parse_flat(tokens, pos + 1, 0, ctx)?;
@@ -295,6 +304,11 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
                 && has_top_level_comma_until(tokens, pos + 1)
             {
                 let (els, next) = parse_bracket_list(tokens, pos + 1, ctx)?;
+                if els.len() == 1 {
+                    // same one-element case as `( ... )` above: the comma was a
+                    // binder body separator, not a list element.
+                    return Ok((els.into_iter().next().unwrap(), next));
+                }
                 return Ok((StructExpr::Vector(els), next));
             }
             let (inner, next) = parse_flat(tokens, pos + 1, 0, ctx)?;
@@ -371,16 +385,43 @@ fn parse_binder(
 ) -> Result<(StructExpr, usize), Diagnostic> {
     let mut pos = pos + 1; // consume the quantifier token
     let mut vars: Vec<String> = Vec::new();
+    // A `\forall N \ge 6 :` sort column starts with a DECLARED symbol (`\ge`) —
+    // the corpus's constraint-sort idiom — and that column must not join the
+    // bound-variable list: the vars END at the first declared symbol once a
+    // name is collected (the `\exists m > 0` and `\exists! \sup S \in
+    // \mathbb R` binders write the same sort column). The FIRST slot may
+    // still be a declared symbol used as the bound name itself (`\forall \Pi
+    // \in \mathfrak H(...)`, `\forall \rho : \mathcal D_1(...)`, both in
+    // corpus statements); `\exists! \sup S` keeps `\sup` and `S` as its vars
+    // and puts the `\in \mathbb R` clause in the sort column.
     while let Some(tok) = tokens.get(pos) {
         match tok {
             Token::Var(v, _) => {
                 vars.push(v.clone());
                 pos += 1;
             }
+            Token::Comma(_) => {
+                // `\forall t, s \in \tau` continues the list after the comma
+                // into ANOTHER NAME; `\forall X, \forall a \in X, ...` ends it
+                // (the comma after a sort column is the binder separator).
+                match tokens.get(pos + 1) {
+                    Some(Token::Var(_, _)) => pos += 1,
+                    Some(Token::Symbol(_, _)) if vars.is_empty() => pos += 1,
+                    _ => break,
+                }
+            }
             // The corpus quantifies over its OWN glyphs too: `\forall \Pi \in
             // \mathfrak{H}(\mathcal{H}_{pq})`, `\forall \mathcal{Q} : ...`. A
-            // declared symbol is a fine bound variable — its tex is the name.
+            // declared symbol is a fine bound variable — its tex is the name —
+            // EXCEPT after the first name, where a declared glyph starts the
+            // sort column instead (`\forall N \ge 6`, `\forall x \in Y`).
             Token::Symbol(id, _) => {
+                let declared = ctx
+                    .by_id(*id as i64)
+                    .is_some_and(|r| ctx.is_declared(&r.tex));
+                if !vars.is_empty() && declared {
+                    break;
+                }
                 let tex = ctx
                     .by_id(*id as i64)
                     .map(|r| r.tex.clone())
@@ -397,11 +438,46 @@ fn parse_binder(
             "expected a bound variable after quantifier",
         ));
     }
+    // The sort column: after `:` (`\forall x : \tau, ...`) OR — the corpus's
+    // constraint-sort idiom — starting directly with the declared relational
+    // glyph (`\forall N \ge 6 : ...`, `\forall a \in X, ...`). The glyph
+    // applies to what follows with the bound name implicit; the engine reads
+    // the column structurally (`ge 6`, `in X`) and the emitter decides the
+    // meaning. The `\ge 6` worth of a column is parsed as one operand — the
+    // fold's undeclared-glyph juxtaposition arm makes `6` an argument — and
+    // `\in \mathbb Q \cap (0,1)` extends through its infix.
     let ty = if matches!(tokens.get(pos), Some(Token::Colon(_))) {
         pos += 1;
         let (t, next) = parse_flat(tokens, pos, 0, ctx)?;
         pos = next;
+        // The corpus's binder separator is `,` (`\forall x : \tau, body`),
+        // but the M-statement idiom writes a second `:` (`\forall f : X \to X
+        // : \exists! g : \tau \to X : (...)`, M_BT_0_1); the body starts after
+        // it. A sort that consumed everything up to a `:` ends at one.
+        if matches!(tokens.get(pos), Some(Token::Colon(_))) {
+            pos += 1;
+        }
         t
+    } else if let Some(Token::Symbol(id, _)) = tokens.get(pos) {
+        let declared = ctx
+            .by_id(*id as i64)
+            .is_some_and(|r| ctx.is_declared(&r.tex));
+        if declared {
+            let head = AtomicComposite::new(*id);
+            pos += 1;
+            let (arg, next) = parse_bin_term(tokens, pos, ctx)?;
+            pos = next;
+            // `\forall N \ge 6 : ...` separates the constraint column from the
+            // body with the format's colon; the sort column's own parse ends at
+            // it.
+            if matches!(tokens.get(pos), Some(Token::Colon(_))) {
+                pos += 1;
+            }
+            StructExpr::Application(head, vec![arg])
+        } else {
+            // No explicit sort: the binder quantifies over an inferred type.
+            StructExpr::Var("_".to_string())
+        }
     } else {
         // No explicit sort: the binder quantifies over an inferred type.
         StructExpr::Var("_".to_string())
@@ -409,11 +485,34 @@ fn parse_binder(
     if matches!(tokens.get(pos), Some(Token::Comma(_))) {
         pos += 1;
     }
-    let (body, next) = parse_flat(tokens, pos, 0, ctx)?;
-    Ok((
-        StructExpr::BinderBlock(kind, vec![StructBinder { vars, ty }], Box::new(body)),
-        next,
-    ))
+    match parse_flat(tokens, pos, 0, ctx) {
+        Ok((body, next)) => Ok((
+            StructExpr::BinderBlock(kind, vec![StructBinder { vars, ty }], Box::new(body)),
+            next,
+        )),
+        // A BINDER WITHOUT A BODY: the corpus writes `\exists! \sup S \in
+        // \mathbb{R}` as the whole consequent — the existence claim itself. The
+        // statement's proposition is then the binder over the trivial body
+        // (`∃! x ∈ A` reads as `∃! x ∈ A, True`), which keeps the statement
+        // parseable rather than collapsing the WHOLE statement to a raw `Var`.
+        Err(_) if matches!(tokens.get(pos), None | Some(Token::RParen(_))) => {
+            // leave the `)` (if any) for the caller; a bare end consumes nothing
+            let next = if matches!(tokens.get(pos), Some(Token::RParen(_))) {
+                pos
+            } else {
+                tokens.len()
+            };
+            Ok((
+                StructExpr::BinderBlock(
+                    kind,
+                    vec![StructBinder { vars, ty }],
+                    Box::new(StructExpr::Var("True".to_string())),
+                ),
+                next,
+            ))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn lex_diag(e: LexError) -> Diagnostic {
@@ -899,6 +998,33 @@ fn parse_bin_term(
 /// `a + b \times c` reads as `a + (b \times c)`. Equal levels nest LEFT — the caller
 /// takes the next one — because association is a theorem (`(a + b) + c = a + (b + c)`),
 /// not metadata, and left is the default the charter's table never has to say.
+
+/// The head of an expression, for a juxtaposition application: an atom or an
+/// existing application's head.
+fn lhs_head(e: &StructExpr) -> qubitick_model::AtomicComposite {
+    match e {
+        StructExpr::Sym(ac) => ac.clone(),
+        StructExpr::Application(ac, _) => ac.clone(),
+        _ => qubitick_model::AtomicComposite::new(0),
+    }
+}
+
+/// Juxtaposition application: `lhs arg` applies the head of `lhs` to `arg`.
+/// Contiguous juxtapositions ACCUMULATE into one application — `\ln 2 x` is
+/// `Apply(ln, [2, x])` — which is why the head is taken from the lhs and the
+/// earlier args kept: applying `\ln` to `2` must not read `\ln (\ln 2)` or
+/// drop the `2` when `x` follows (a plain `Apply(head, [arg])` did both).
+fn juxta_apply(lhs: StructExpr, arg: StructExpr) -> StructExpr {
+    let head = lhs_head(&lhs);
+    match lhs {
+        StructExpr::Application(ac, mut args) if ac.primary == head.primary => {
+            args.push(arg);
+            StructExpr::Application(ac, args)
+        }
+        _ => StructExpr::Application(head, vec![arg]),
+    }
+}
+
 fn fold_infix(
     tokens: &[Token],
     pos: usize,
@@ -927,11 +1053,63 @@ fn fold_infix(
             // read as a level-0 infix: `\mathcal K \Delta \mathfrak L \wedge
             // \neg(X)` became `Apply(neg, [Δ K 𝔏, X])` — the argument that made
             // A_A_5's completion a two-argument negation.
+            //
+            // EXCEPT when the prefix glyph opens its ARGUMENT LIST (`(`): it is
+            // then a function head in OPERAND position — `\ln \Omega_{N_1, N_2}
+            // ^{\perp}(M - A, B - M)` juxtaposes `\ln` onto the application
+            // `\Omega^{\perp}_{N_1,N_2}(M - A, B - M)` (the same shape as the
+            // corpus's own `S_N(\beta) = \ln \Omega_N(\beta)`, D_BT_2_3). A bare
+            // prefix operand (`\neg` after a complete operand) still breaks.
+            if matches!(tokens.get(pos + 1), Some(Token::LParen(_))) {
+                let (arg, next) = parse_atom(tokens, pos, ctx)?;
+                lhs = juxta_apply(lhs, arg);
+                pos = next;
+                continue;
+            }
             break;
         }
         // An operator is one a DECLARATION states. The engine owns no vocabulary to
         // fall back on, so a glyph nothing declares cannot head a term here: this is
-        // the corpus's error, and it names it.
+        // the corpus's error, and it names it. EXCEPT a bare UNDECLARED glyph after
+        // a complete operand is the corpus's JUXTAPOSITION idiom (`\ln 2`, `2^k`,
+        // `(k+1) 2^k`) — the operand's argument, not an operator: applying it keeps
+        // the statement structural instead of collapsing the whole expression to a
+        // raw-text `Var` fallback.
+        let declared = ctx
+            .by_id(id as i64)
+            .is_some_and(|r| ctx.is_declared(&r.tex));
+        if !declared {
+            // A bare UNDECLARED glyph after a complete operand is the corpus's
+            // JUXTAPOSITION idiom (`\ln 2`, `2^k`) — the operand's argument,
+            // not an operator: applying it keeps the statement structural.
+            // BUT an undeclared glyph FOLLOWED BY ANOTHER OPERAND (`a Δ b`
+            // with Δ undeclared) is an operator in infix position, not an
+            // argument: its corpus owes a declaration, and the refusal is the
+            // honest error (garbling the statement into `a(Δ) b` would also
+            // write a dummy-head application that the ingest's FK refuses).
+            // A glyph can still be an ARGUMENT when what follows it is an
+            // OPERATOR-shaped symbol (`\ln 2 > 0` — the `>` is declared): the
+            // `2` there is `ln`'s argument, not an operator. Anything else —
+            // a Var, a paren, an undeclared symbol (`a \Delta arnothing`
+            // in a corpus that declares neither) — is the next OPERAND, and
+            // the undeclared glyph is sitting in operator position.
+            let operand_follows = matches!(
+                tokens.get(pos + 1),
+                Some(Token::Var(_, _))
+                    | Some(Token::LParen(_))
+                    | Some(Token::LBrace(_))
+                    | Some(Token::Forall(_))
+                    | Some(Token::Exists(_))
+            ) || matches!(tokens.get(pos + 1), Some(Token::Symbol(id2, _))
+                if !ctx.by_id(*id2 as i64).is_some_and(|r| ctx.is_declared(&r.tex)));
+            if operand_follows {
+                require_declared_operator(ctx, id, pos)?;
+            }
+            let (arg, next) = parse_atom(tokens, pos, ctx)?;
+            lhs = juxta_apply(lhs, arg);
+            pos = next;
+            continue;
+        }
         require_declared_operator(ctx, id, pos)?;
         let level = infix_level(ctx, id);
         if level < min {

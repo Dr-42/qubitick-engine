@@ -434,7 +434,7 @@ fn justify_multi(
     tc: &TermCtx,
 ) -> Option<String> {
     const MAX_DEPTH: usize = 4;
-    const MAX_STEPS: usize = 600;
+    const MAX_STEPS: usize = 6000;
     // OWNED for the length of the function: a law borrows the rule it came from, and a rule
     // fetched for a citation that names no tier is gathered from every tier that numbers it.
     let mut owned: Vec<(crate::rules::AxRule, bool)> = Vec::new();
@@ -477,6 +477,11 @@ fn justify_multi(
     let l = render(lhs);
     let r = render(rhs);
 
+    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+        let heads: Vec<String> = laws.iter().map(|x| x.rule.head.clone()).collect();
+        eprintln!("jm: {} laws {:?}", laws.len(), heads);
+    }
+
     /* THE RING COMPUTATION CLOSES FIRST. A row like `(q Δ a Δ c) ∩ (q Δ a Δ b) =
        (q ∩ q) Δ (a ∩ a) Δ ∅` expands, collapses and cancels in a fixed sequence —
        the breadth-first search below both fails to reach it AND explodes on its
@@ -494,6 +499,9 @@ fn justify_multi(
         .collect();
     if let Some(term) = ring_term(lhs, rhs, &laws, &plan_rules, &render, &l, &r, tc) {
         return Some(term);
+    }
+    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+        eprintln!("jm: ring plan failed; BFS starts");
     }
 
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -514,6 +522,9 @@ fn justify_multi(
                 }
                 steps += 1;
                 if steps > MAX_STEPS {
+                    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                        eprintln!("jm: hit {MAX_STEPS} steps at depth {depth} cur {:?}", cur);
+                    }
                     return None;
                 }
                 let composed = if term.is_empty() {

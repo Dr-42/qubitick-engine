@@ -318,6 +318,17 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"(?<![A-Za-z_\\])([a-z])(?=\s*\()",
                  lambda m: m.group(1) + " \\cdot ", tex)
     tex = rewrite_in_binders(tex)
+    # A RELATION CHAIN `a \ge b > c` is two claims (a \u2265 b AND b > c), and the
+    # engine's grammar has no chain notation \u2014 a relation after a complete
+    # operand reads as a fresh term start. The corpus writes chains as the
+    # middle term's double claim (T_BT_2_2's `S_N(f-a) \ge \ln 2 > 0`,
+    # T_BT_0_2's `w \ge 2 > 1`); split them into the conjunctive meaning, with
+    # the middle term repeated, so the whole statement stays structural.
+    tex = re.sub(
+        r"((?:\\ge|\\le|<|>|=)\s+[^>,;:()]+?)\s+>\s+([^\\,;:()\s]+)",
+        lambda m: f"{m.group(1)} \\wedge {m.group(1).split(None, 1)[1].rstrip()} > {m.group(2)}",
+        tex,
+    )
     return re.sub(r"\s+", " ", tex).strip()
 
 def strip_outer_pair(tex: str) -> str:
@@ -1024,6 +1035,7 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
             role = ""
         field = field_for(tok, taken)
         taken.add(field)
+        nm = re.sub(r"\W+", "_", field)
         if tok in PRIMITIVES:
             # the ring cell: the corpus's own ground carries these, and only these
             ar = PRIM_ARITY.get(tok, 0)
@@ -1046,7 +1058,13 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
                 glyph = r"\| x \|"
             elif tok == "|":
                 glyph = "| x |"
-        nm = re.sub(r"\W+", "_", field)
+            elif tok == ">":
+                # `>` is written BETWEEN two operands everywhere in the
+                # stratum (`w \ge 2 > 1`, `\ln 2 > 0`, `\exists m > 0`); the
+                # spaced-adjacency scan sees `2 > 1` as bare and would declare
+                # a prefix `> a` that refuses the infix reading in the fold.
+                glyph = "a > b"
+                fields[tok] = (field, 2)
         p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nm}.qbit"
         p.write_text(f"D.ATOM.{n:02d}. {nm}\n{glyph}\n{role}Type: R.{field}\n")
     return fields

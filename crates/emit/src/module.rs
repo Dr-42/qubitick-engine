@@ -2377,7 +2377,12 @@ fn visit_expr_scoped(
 
 /// Record `e`'s head symbol as a sort (it is used as a binder type).
 fn mark_sort_of(e: &Expr, sorts: &mut HashSet<u32>, seen: &mut HashSet<u32>) {
-    let Some(id) = head_id(e) else { return };
+    // Only a BARE glyph type is a carrier (`\forall S : \mathfrak E`). An
+    // APPLIED type is not: the constraint-sort column `\forall N \ge 6 : ...`
+    // reads `ge 6` as the binder type, and marking its head `\ge` as a sort
+    // collapsed every `\ge` use to `Prop` in the module's rendering.
+    let Expr::Sym(ac) = e else { return };
+    let id = ac.primary;
     seen.insert(id);
     sorts.insert(id);
 }

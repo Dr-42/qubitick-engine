@@ -6,6 +6,14 @@ pub fn render(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
     render_node(e, lean_name)
 }
 
+/// A bound variable's Lean spelling. A corpus binder can name its OWN glyphs
+/// (`\forall \rho : \mathcal D_1(...)`, `\exists! \sup S \in \mathbb R`); the
+/// tex is not a Lean identifier (`\`, `{`, `}` are invalid tokens there), so
+/// the LaTeX scaffolding is stripped before the name enters a lambda.
+fn lean_var(v: &str) -> String {
+    v.replace('\\', "").replace('{', "_").replace('}', "")
+}
+
 fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
     match e {
         Expr::Sym(ac) => render_atomic(ac, lean_name),
@@ -57,7 +65,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
                 for b in binders {
                     for v in &b.vars {
                         let ty = render(&b.ty, lean_name);
-                        out.push_str(&format!(" (fun {v} : {ty} => "));
+                        out.push_str(&format!(" (fun {} : {ty} => ", lean_var(v)));
                     }
                 }
                 out.push_str(&render(body, lean_name));
@@ -69,7 +77,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
                 for b in binders {
                     let ty = render(&b.ty, lean_name);
                     for v in &b.vars {
-                        acc.push_str(&binder_prefix(*kind, v, &ty));
+                        acc.push_str(&binder_prefix(*kind, &lean_var(v), &ty));
                     }
                 }
                 acc.push_str(&render(body, lean_name));

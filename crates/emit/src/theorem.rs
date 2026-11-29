@@ -15,7 +15,10 @@ pub(crate) fn free_idents(e: &Expr) -> Vec<String> {
         match e {
             Expr::Sym(_) => {}
             Expr::Var(v) => {
-                if !bound.contains(v) && !out.contains(v) {
+                // `True` is the ENGINE's trivial binder body (`\exists! \sup S
+                // \in \mathbb R` reads as `∃! … , True`), never a corpus var;
+                // a free-var abstraction must not generalize it.
+                if v != "True" && !bound.contains(v) && !out.contains(v) {
                     out.push(v.clone());
                 }
             }
