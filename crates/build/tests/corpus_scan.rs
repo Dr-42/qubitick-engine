@@ -54,5 +54,5 @@ fn scan_bt_corpus_statements() {
     // rows, `{...\}-tokens, and the remaining sort compounds). Each
     // translate/parser root fixed LOWERS the fence; the build's 0-error goal
     // tracks the same list.
-    assert!(vars <= 16, "{} var-fallback statements (fence: 16)", vars);
+    assert!(vars <= 13, "{} var-fallback statements (fence: 13)", vars);
 }

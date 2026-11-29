@@ -1435,8 +1435,9 @@ fn first_glyph_line(src: &str) -> String {
 /// The head `\command` (with optional braced argument) of a surface glyph line.
 fn head_control_word(line: &str) -> Option<String> {
     let trimmed = line.trim();
-    // A LETTER-HEADED glyph with mods (`D_\tau a`, `p_{\mathcal V} a`,
-    // `G_1`): the leading letter and its `_`/`^` attachments are ONE tex — the
+    // A LETTER- OR NUMERAL-HEADED glyph with mods (`D_\tau a`,
+    // `p_{\mathcal V} a`, `G_1`, `2^k`, `2^{n+1}`): the leading letter/digit
+    // and its `_`/`^` attachments are ONE tex — the
     // lexer's word path absorbs the mods (`absorb_mods`) and resolves the whole
     // (`by_tex("D_\tau")`), so the DECLARED tex must be that same whole. The
     // first `\command` inside the mods is not the head: before this, `D_\tau a`
@@ -1445,7 +1446,7 @@ fn head_control_word(line: &str) -> Option<String> {
     // the corpus owns. A letter followed by a SPACE is an operand (`a \le b`),
     // not a head, and falls through to the branches below.
     let b = trimmed.as_bytes();
-    if b.first().is_some_and(|c| c.is_ascii_alphabetic())
+    if b.first().is_some_and(|c| c.is_ascii_alphanumeric())
         && b.get(1).is_some_and(|c| *c == b'_' || *c == b'^')
     {
         let mut tex = String::from(b[0] as char);

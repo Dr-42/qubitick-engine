@@ -992,7 +992,7 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
     # and the parser read the applications (and the coverage scan a homed
     # glyph for every token a statement writes).
     for t in list(texts):
-        for mm in re.finditer(r"([0-9]+)\^([a-zA-Z_]|\{[^{}]*\})|([A-Z])\s*\(|([0-9]+)", t):
+        for mm in re.finditer(r"([0-9]+)\^([a-zA-Z_]|\{[^{}]*\})|([A-Z])\s*\(|(-?[0-9]+)", t):
             if mm.group(1):
                 # a numeral POWER (`2^k`, `2^{n+1}`): the lexer joins the mod
                 # into one tex when the full spelling is registered — declare
@@ -1047,7 +1047,13 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
             p = OUT / "Era0/Strata0/Definitions" / f"D_ATOM_{n:02d}_{nmf}.qbit"
             p.write_text(f"D.ATOM.{n:02d}. {nm}\n{lhs}\n{role}Sema: {body}\n")
             continue
-        shape = usage_shape(tok, texts)
+        if re.fullmatch(r"-?[0-9]+(\^.*)?", tok):
+            # NUMERALS are bare glyphs, never operators: a spaced use (`1 - p`
+            # in a tuple) derived a prefix `1 a` and the `1` in `\ge 1` refused
+            # to sit in operand position.
+            shape = "bare"
+        else:
+            shape = usage_shape(tok, texts)
         if tok in CONNECTIVE:
             role = "Role: connective\n"
         else:
