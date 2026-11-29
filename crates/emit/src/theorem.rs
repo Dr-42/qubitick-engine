@@ -492,9 +492,9 @@ pub fn emit_theorem(
            `axiom <Name> : <statement>` assumes exactly the one statement the author has not
            proved — local, named, and countable by `#print axioms`, and the build reports it
            (`proof.admitted`, and the report's `admitted` count). */
-        format!("axiom {} : {stmt}\n", theorem.base.name)
+        format!("axiom {} : {stmt}\n", crate::module::lemma_name(&theorem.base.name))
     } else if proof.contains('\n') {
-        let mut b = format!("def {} : {stmt} :=\n", theorem.base.name);
+        let mut b = format!("def {} : {stmt} :=\n", crate::module::lemma_name(&theorem.base.name));
         for (i, line) in proof.lines().enumerate() {
             b.push_str("  ");
             if i == 0 {
@@ -507,7 +507,7 @@ pub fn emit_theorem(
     } else {
         format!(
             "def {} : {stmt} :=\n  {intro}{proof}\n",
-            theorem.base.name
+            crate::module::lemma_name(&theorem.base.name)
         )
     };
     let _ = namespace;

@@ -82,7 +82,89 @@ pub fn parse_struct(tokens: &[Token], ctx: &Ctx) -> Result<(StructExpr, usize), 
              corpus can read",
         ));
     }
-    Ok((e, pos))
+    Ok((bind_binder_vars(e, &[], ctx), pos))
+}
+
+/// A BOUND VARIABLE SHADOWS A GLYPH OF THE SAME TEX.
+///
+/// `\forall P : \mathbb{C}[X], \deg P \ge 1 \implies \exists z : \mathbb{C}, P(z) = 0`
+/// (T_BT_2_3) and `\forall P : \mathfrak{E}, P \subseteq \tau \implies [... \implies
+/// P = \tau]` (A_A_3) bind `P` as a VARIABLE. The lexer resolves a bare `P` to the
+/// declared `P a` glyph, so without this pass every use inside a binder would read as
+/// the glyph: the A_A_3 equation `P = \tau` survived `equation_leaves`' bare-variable
+/// guard ("a bare-variable left side is a claim, not a law") as `Eq P_1_1 tau`, and the
+/// ground field `ax_10 : Eq P_1_1 Prop` equated the unapplied stub with the carrier.
+/// The binder's vars are its texes (parser collection); a Sym whose tex is in scope
+/// demotes to that variable. Nested binders extend the scope; a binder's OWN sort
+/// column is read under the OUTER scope (the sort is not the variable being bound).
+fn bind_binder_vars(e: StructExpr, scope: &[String], ctx: &Ctx) -> StructExpr {
+    use StructExpr as S;
+    fn in_scope(tex: &str, scope: &[String]) -> bool {
+        scope.iter().any(|v| v == tex)
+    }
+    match e {
+        S::Sym(ac) => {
+            let tex = ctx
+                .by_id(ac.primary as i64)
+                .map(|r| r.tex.clone())
+                .unwrap_or_default();
+            if in_scope(&tex, scope) {
+                S::Var(tex)
+            } else {
+                S::Sym(ac)
+            }
+        }
+        S::Application(head, args) => S::Application(
+            head,
+            args.into_iter().map(|a| bind_binder_vars(a, scope, ctx)).collect(),
+        ),
+        S::Bracket(id, args) => S::Bracket(
+            id,
+            args.into_iter().map(|a| bind_binder_vars(a, scope, ctx)).collect(),
+        ),
+        S::Matrix(rows) => S::Matrix(
+            rows.into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|x| bind_binder_vars(x, scope, ctx))
+                        .collect()
+                })
+                .collect(),
+        ),
+        S::Vector(els) => S::Vector(
+            els.into_iter().map(|a| bind_binder_vars(a, scope, ctx)).collect(),
+        ),
+        S::Set(els) => S::Set(
+            els.into_iter().map(|a| bind_binder_vars(a, scope, ctx)).collect(),
+        ),
+        S::Bin(id, l, r) => S::Bin(
+            id,
+            Box::new(bind_binder_vars(*l, scope, ctx)),
+            Box::new(bind_binder_vars(*r, scope, ctx)),
+        ),
+        S::RecursorBlock(scrut, cases) => S::RecursorBlock(
+            Box::new(bind_binder_vars(*scrut, scope, ctx)),
+            cases
+                .into_iter()
+                .map(|(pat, body)| (pat, bind_binder_vars(body, scope, ctx)))
+                .collect(),
+        ),
+        S::BinderBlock(kind, binders, body) => {
+            let mut inner: Vec<String> = scope.to_vec();
+            for b in &binders {
+                inner.extend(b.vars.iter().cloned());
+            }
+            let binders = binders
+                .into_iter()
+                .map(|b| StructBinder {
+                    vars: b.vars,
+                    ty: bind_binder_vars(b.ty, scope, ctx),
+                })
+                .collect();
+            S::BinderBlock(kind, binders, Box::new(bind_binder_vars(*body, &inner, ctx)))
+        }
+        S::Var(v) => S::Var(v),
+    }
 }
 
 /// Whether a glyph acts as a prefix (unary) operator.
