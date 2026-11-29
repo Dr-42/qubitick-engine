@@ -537,10 +537,23 @@ pub fn lex(src: &str, ctx: &Ctx) -> Result<Vec<Token>, LexError> {
                 // swap/grading/Haar operators `S`, `T`, `U`) resolves to that symbol
                 // — WITHOUT absorbing any `_`/`^` that follow: the mods stay
                 // structural tokens, so `T_{jk}` is the symbol `T` with a subscript
-                // mod, not a one-piece name.
+                // mod, not a one-piece name. The FULL tex with the mods absorbed
+                // wins when IT is the registered glyph (`S_\Xi` is its own atom,
+                // declared `S_\Xi a`, while `S` alone is another): a declared
+                // modded tex must not be split into letter + mods, or the use
+                // renders the base's name (`R.S_Xi`) glued to the mod's name,
+                // where the ground declares one symbol for the pair.
                 if let Some(rows) = ctx.by_tex(&word)
                     && let Some(r) = rows.first()
                 {
+                    let mut full = word.clone();
+                    let after_word = i;
+                    absorb_mods(&mut full, bytes, &mut i, n);
+                    if i != after_word && ctx.by_tex(&full).is_some() {
+                        resolve_symbol(&mut tokens, &full, start, i, ctx)?;
+                        continue;
+                    }
+                    i = after_word;
                     tokens.push(Token::Symbol(r.id as u32, Span::new(start, i)));
                     continue;
                 }
