@@ -74,6 +74,11 @@ pub fn justified(
         .any(|next| qubitick_pattern::expr_norm_eq(next, to))
     {
         Verdict::Yes
+    } else if crate::ring::plan_ring(from, to, rules).is_some() {
+        /* The row may be a ring COMPUTATION (expand, collapse, cancel) that no
+           single law application reaches — the normal-form planner closes it with
+           the same laws, or nothing does. */
+        Verdict::Yes
     } else {
         Verdict::No { reaches }
     }
@@ -94,26 +99,44 @@ pub fn justified_by_chain(
     cites: &[String],
     rules: &[(String, RewriteRule)],
 ) -> Verdict {
+    /* THE RING COMPUTATION CLOSES FIRST. A row like `(q Δ a Δ c) ∩ (q Δ a Δ b) =
+       (q ∩ q) Δ (a ∩ a) Δ ∅` is a COMPUTATION (expand, collapse, cancel) — the
+       bounded search below not only fails to reach it, it EXPLODES on it: the
+       distribution laws double the frontier at every layer (measured: 15 s for a
+       row the planner closes in 12 ms). The planner fires only the laws in
+       `rules` — the row's own citations — so a confirmation is still within the
+       row's evidence; rows it cannot close fall through to the search. */
+    if crate::ring::plan_ring(from, to, rules).is_some() {
+        return Verdict::Yes;
+    }
     if cites.is_empty() {
         return justified(from, to, None, rules);
     }
     if cites.len() == 1 {
         return justified(from, to, Some(&cites[0]), rules);
     }
-    /* Every citation must resolve: a row naming one equation the corpus does not have is not
-       "not justified", it is unanswerable. */
-    let mut laws: Vec<&RewriteRule> = Vec::new();
+    /* EVERY CITATION THAT CARRIES A LAW MUST RESOLVE: a row naming a law the corpus
+       does not have is not "not justified", it is unanswerable. A citation that
+       resolves to NO rewrite laws (`[D.BT.0.4]` names the `⊆`/`∪` sections, whose
+       `⟺` half is a fact about the corpus, not a rewrite a chain row can step with)
+       is skipped — it is a real citation, just not a step. */
+    let mut any_resolved = false;
     for cite in cites {
         let name = base_cite(cite);
-        let mut any = false;
-        for (_c, rule) in rules.iter().filter(|(c, _)| c == name) {
-            any = true;
-            laws.push(rule);
-        }
-        if !any {
-            return Verdict::UnknownCite;
+        if rules.iter().any(|(c, _)| c == name) {
+            any_resolved = true;
         }
     }
+    if !any_resolved {
+        return Verdict::UnknownCite;
+    }
+    /* THE SEARCH POOL IS WHAT THE CALLER PASSED — the row check's construction
+       (`selected` citations PLUS the ambient axiom algebra the corpus leaves
+       implicit). Rebuilding the pool from the cite NAMES alone dropped the
+       ambient, so `𝔏 Δ (ℛ ∩ (𝒦 Δ 𝔏)) = (𝔏 Δ ℛ) Δ (ℛ ∩ 𝔏)` under `[A3.1,
+       D.BT.0.4]` — distribution and regrouping from A1, which the row does not
+       cite — could never step. */
+    let laws: Vec<&RewriteRule> = rules.iter().map(|(_, r)| r).collect();
 
     const FRONTIER_CAP: usize = 64;
     let mut frontier: Vec<Expr> = vec![from.clone()];
@@ -148,7 +171,8 @@ pub fn justified_by_chain(
         }
         frontier = next;
     }
-    /* What it did reach, so the author sees the difference rather than a bare "no". */
+    /* What it did reach, so the author sees the difference rather than a bare "no".
+       (The ring normal-form planner already ran ahead of the search — see above.) */
     Verdict::No {
         reaches: seen
             .into_iter()

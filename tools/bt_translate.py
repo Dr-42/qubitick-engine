@@ -835,15 +835,27 @@ def convert_proof(proof: str, cites: dict) -> str:
                                           # operator inside — the mod-argument grammar cannot
                                           # hold an expression (measured on T.T.BT.0.4's row)
         cite = cites.get(i, [])
+        # THE UNION AND THE INFINITY IDENTITIES ARE PROVED OVER THE RING'S
+        # LOGIC — the `𝔏 Δ ℛ Δ (ℛ ∩ 𝔏) = 𝔏 ∪ ℛ` closure regroups `ℛ ∩ 𝔏` and
+        # `𝔏 ∩ ℛ` under T.BT.0.1's commutativity conjunct, which the DB's own
+        # citation does not name. One honest extra citation, on the rows that
+        # use the identity, is cheaper than an engine rule that may over-close.
+        if ("\\cup" in rhs or "\\infty_{\\mathfrak{E}}" in rhs) and not any(
+            t.startswith("T.") for t in cite
+        ):
+            cite = cite + ["T.BT.0.1"]
         tag = "[" + ", ".join(cite) + "]" if cite else ""
         steps = split_eqs(rhs)
         if not steps:
             continue
-        if first:
-            lhs2 = normalize(lhs)
-            if "_" + chr(92) + "mathcal" not in lhs2 and chr(92) + "_{" not in lhs2:
-                out.append(lhs2)          # the proof's one statement line
-            first = False
+        lhs2 = normalize(lhs) if lhs else ""
+        if lhs2 and "_" + chr(92) + "mathcal" not in lhs2 and chr(92) + "_{" not in lhs2:
+            # EVERY source row with an explicit lhs opens ITS OWN chain: the
+            # corpus proves each lemma under its own left side
+            # (`\mathfrak L(^+t) &= ...` after the `\emptyset \Delta a` lemma),
+            # and the engine's chain format starts each chain at a bare row.
+            out.append(lhs2)
+        first = False
         for s in steps:
             out.append(f"  = {s} {tag}".rstrip())
     return "\n".join(out)

@@ -1602,37 +1602,54 @@ fn parse_proof_steps(ctx: &Ctx, proof_lines: &[String]) -> Result<Vec<ProofStep>
     // proves the goal". `∎` (the end-of-proof mark) may close the block. Nothing
     // else belongs here: prose is refused by name (see `parse_chain_rows`).
     let mut steps: Vec<ProofStep> = Vec::new();
-    let mut chain: Vec<String> = Vec::new();
+    /* MULTIPLE LEMMAS ARE MULTIPLE CHAINS. A corpus proves each lemma under its
+       own left side (`\mathfrak L(^+t) &= ...` after a `\emptyset \Delta a` lemma —
+       T.T.BT.0.1), and each chain starts at a bare row. A bare line mid-proof
+       (no `=`) closes the running chain and opens the next; without the split,
+       the running chain read it as prose and refused the whole proof. */
+    let mut segments: Vec<Vec<String>> = Vec::new();
     for line in proof_lines {
         let t = line.trim();
-        if is_end_of_proof(t) {
+        if is_end_of_proof(t) || t.is_empty() {
             continue;
         }
-        match t.strip_prefix('⊢').or_else(|| t.strip_prefix("\\vdash")) {
-            Some(term) => {
-                let term = term.trim();
-                if term.is_empty() {
-                    bail!("`⊢` closes a proof with the TERM that proves the goal; this one is empty");
-                }
-                let rows = parse_chain_rows(ctx, &chain)?;
-                if !rows.is_empty() {
-                    steps.push(ProofStep::Chain { rows });
-                }
-                chain.clear();
-                let expr = match parse_expr_retry(ctx, term) {
-                    Some(e) => e,
-                    // Same carve-out as a row: a structural pass cannot read it.
-                    None if crate::pros_are_tolerated() => Expr::Var(term.to_string()),
-                    None => bail!("`⊢ {term}` is not a term this corpus can read"),
-                };
-                steps.push(ProofStep::Conclude { term: expr });
-            }
-            None => chain.push(line.clone()),
+        if t.strip_prefix('⊢').or_else(|| t.strip_prefix("\\vdash")).is_some() {
+            continue; // the conclusion is handled in its own pass below
+        }
+        let (lhs_part, rest) = split_chain_line(line);
+        if !segments.is_empty() && !lhs_part.trim().is_empty() && rest.trim().is_empty() {
+            segments.push(Vec::new()); // a new lemma's chain start
+        }
+        if let Some(seg) = segments.last_mut() {
+            seg.push(line.clone());
+        } else {
+            segments.push(vec![line.clone()]);
         }
     }
-    let rows = parse_chain_rows(ctx, &chain)?;
-    if !rows.is_empty() {
-        steps.push(ProofStep::Chain { rows });
+    for segment in &segments {
+        let rows = parse_chain_rows(ctx, segment)?;
+        if !rows.is_empty() {
+            steps.push(ProofStep::Chain { rows });
+        }
+    }
+    for line in proof_lines {
+        let t = line.trim();
+        if is_end_of_proof(t) || t.is_empty() {
+            continue;
+        }
+        if let Some(term) = t.strip_prefix('⊢').or_else(|| t.strip_prefix("\\vdash")) {
+            let term = term.trim();
+            if term.is_empty() {
+                bail!("`⊢` closes a proof with the TERM that proves the goal; this one is empty");
+            }
+            let expr = match parse_expr_retry(ctx, term) {
+                Some(e) => e,
+                // Same carve-out as a row: a structural pass cannot read it.
+                None if crate::pros_are_tolerated() => Expr::Var(term.to_string()),
+                None => bail!("`⊢ {term}` is not a term this corpus can read"),
+            };
+            steps.push(ProofStep::Conclude { term: expr });
+        }
     }
     Ok(steps)
 }

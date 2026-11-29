@@ -108,6 +108,7 @@ fn starts_operand(t: Option<&Token>) -> bool {
         Some(Token::Symbol(_, _))
             | Some(Token::Var(_, _))
             | Some(Token::LParen(_))
+            | Some(Token::LBrace(_))
             | Some(Token::Forall(_))
             | Some(Token::Exists(_))
     )
@@ -210,7 +211,12 @@ fn parse_atom(tokens: &[Token], pos: usize, ctx: &Ctx) -> Result<(StructExpr, us
             // the braces in the token stream (`LBrace n RBrace LBrace d RBrace`)
             // and emitted the bare head as a `Symbol`. Fold the groups into an
             // application: `\frac{n}{d}` = `Apply(frac, [n, d])`.
-            if matches!(tokens.get(next), Some(Token::LBrace(_))) {
+            // A SYM-PAIR head (`|`, `\Vert`) never takes braced arguments: its
+            // `{…}` (a set literal: `|\{q,a,b,c,d,e\}|`) is the pair's interior,
+            // and the braced-arg fold used to cut it off at the first element.
+            if matches!(tokens.get(next), Some(Token::LBrace(_)))
+                && !is_sym_pair_glyph(ctx, *id)
+            {
                 let (args, next) = parse_braced_args(tokens, next, ctx)?;
                 return Ok((StructExpr::Application(ac, args), next));
             }

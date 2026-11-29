@@ -12,6 +12,7 @@ pub mod justify;
 pub mod discriminate;
 pub mod env;
 pub mod induction;
+pub mod ring;
 pub mod rewrite;
 pub mod rules;
 pub mod termctx;

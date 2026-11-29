@@ -114,9 +114,19 @@ pub fn try_rewrite(e: &Expr, rule: &RewriteRule) -> Vec<(Expr, RewriteStep)> {
             // substitution then returns `to` UNCHANGED, landing a literal `a` in the
             // term that Lean rejects as a free variable. That is one of the ways a
             // `cannot-justify` row yields a term Lean then refuses.
+            //
+            // The guard must name the LAW's OWN metavariables only: a substitution
+            // result legitimately carries the ROW's free variables (`𝔏 t` mentions
+            // the theorem's `t`), and rejecting them rejected every law applied to
+            // a parameterised term — distribution over `ℛ t` never fired.
+            let mut metas: Vec<String> = Vec::new();
+            expr_idents(from, &mut metas);
+            expr_idents(to, &mut metas);
             let mut unbound: Vec<String> = Vec::new();
             expr_idents(&after, &mut unbound);
-            if unbound.iter().any(|m| !binds.iter().any(|(n, _)| n == m)) {
+            if unbound.iter().any(|m| {
+                metas.contains(m) && !binds.iter().any(|(n, _)| n == m)
+            }) {
                 continue;
             }
             // A rule that rewrites a term to itself would let a search spin.

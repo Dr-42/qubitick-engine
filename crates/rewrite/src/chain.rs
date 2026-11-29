@@ -221,14 +221,16 @@ struct Law<'a> {
     tgt: Expr,
     vars: Vec<String>,
     rev: bool,
+    /// ∧-projection tail for a theorem leaf (`((T.1.1.1) a b).1.1.2`).
+    post: String,
+    /// The substituted target under the CURRENT bindings — a definitional step
+    /// closes by `Eq.refl` of this state.
+    tgt_subst: Expr,
 }
 
 fn law_of(rule: &crate::rules::AxRule, rev: bool) -> Option<Law<'_>> {
-    // Definitional unfolding is a kernel-conversion step, handled by the direct
-    // justifier; it is not a rewrite the search can compose with.
-    if rule.definitional {
-        return None;
-    }
+    // Definitional rules are rewrites TOO: the union-definitional step
+    // (`(𝔏 Δ ℛ) ∩-shape → 𝔏 ∪ ℛ`) only the definition can close.
     let (_vars, body) = crate::rules::strip_binders(&rule.statement);
     let Expr::Apply(head, args) = &body else {
         return None;
@@ -248,10 +250,12 @@ fn law_of(rule: &crate::rules::AxRule, rev: bool) -> Option<Law<'_>> {
     };
     Some(Law {
         rule,
-        pat,
-        tgt,
+        pat: pat.clone(),
+        tgt: tgt.clone(),
         vars,
         rev,
+        post: rule.post.clone(),
+        tgt_subst: tgt,
     })
 }
 
@@ -304,12 +308,22 @@ fn law_term(
             _ => rendered.push(sv),
         }
     }
+    // A DEFINITIONAL step is the unfolding itself: `Eq.refl` of the resulting
+    // state (Lean's kernel conversion validates the `≡`), exactly what the
+    // direct justifier emits.
+    if law.rule.definitional {
+        let sv = qubitick_lean::render(&law.tgt_subst, &|id| tc.resolve(id));
+        return Some(format!("Eq.refl ({sv})"));
+    }
     let field = law.rule.head.clone();
-    // Parenthesize an applied law so it cannot re-associate inside a call.
-    let core = if rendered.is_empty() {
-        field
-    } else {
-        format!("({field} {})", rendered.join(" "))
+    // A theorem LEAF carries its conjunction-projection tail AFTER the arguments
+    // (`(T_BT_0_1.1.1.1 a b).1.1.2`); the head holds the path before the `∀`.
+    // Without arguments the projections simply chain (`T.1` + `.1.1.2` = `T.1.1.1.2`).
+    let core = match (&law.post[..], rendered.is_empty()) {
+        ("", true) => field,
+        ("", false) => format!("({field} {})", rendered.join(" ")),
+        (post, true) => format!("{field}{post}"),
+        (post, false) => format!("({field} {}).{post}", rendered.join(" ")),
     };
     Some(if reversed {
         format!("@Eq.symm _ _ _ ({core})")
@@ -431,6 +445,27 @@ fn justify_multi(
             }
         }
     }
+    /* THE AMBIENT AXIOM LAWS: a row that cites an axiom line may ALSO step with
+       the OTHER axioms' equations — the corpus cites the construction (`A3.1`,
+       `D.BT.0.4`) and lets the ring algebra of `A1` stay implicit (the same
+       ambient the row check applies). Without it the emission of `𝔏 Δ (ℛ ∩
+       (𝒦 Δ 𝔏)) = (𝔏 Δ ℛ) Δ (ℛ ∩ 𝔏)` — distribution and regrouping under `[A3.1,
+       D.BT.0.4]` — has no law to distribute with. */
+    if refs
+        .iter()
+        .any(|r| matches!(r.name, qubitick_model::CiteName::AxiomLine { .. }))
+    {
+        let mut present: Vec<String> = owned
+            .iter()
+            .filter_map(|(r, _)| if r.head.is_empty() { None } else { Some(r.head.clone()) })
+            .collect();
+        for rule in rules.ambient() {
+            if !present.contains(&rule.head) {
+                present.push(rule.head.clone());
+                owned.push((rule, false));
+            }
+        }
+    }
     let laws: Vec<Law> = owned
         .iter()
         .filter_map(|(rule, rev)| law_of(rule, *rev))
@@ -440,6 +475,27 @@ fn justify_multi(
     }
     let render = |e: &Expr| lean_render(e, &|id| tc.resolve(id));
     let l = render(lhs);
+    let r = render(rhs);
+
+    /* THE RING COMPUTATION CLOSES FIRST. A row like `(q Δ a Δ c) ∩ (q Δ a Δ b) =
+       (q ∩ q) Δ (a ∩ a) Δ ∅` expands, collapses and cancels in a fixed sequence —
+       the breadth-first search below both fails to reach it AND explodes on its
+       distribution states (measured: 15 s of frontier for a row the planner
+       closes in 12 ms). The planner replays only the CITED laws as a real
+       `@Eq.trans` chain, so an emission is still within the row's evidence. */
+    let plan_rules: Vec<(String, crate::diff::RewriteRule)> = laws
+        .iter()
+        .map(|law| {
+            (
+                String::new(),
+                crate::diff::RewriteRule::new(law.pat.clone(), law.tgt.clone(), None::<String>),
+            )
+        })
+        .collect();
+    if let Some(term) = ring_term(lhs, rhs, &laws, &plan_rules, &render, &l, &r, tc) {
+        return Some(term);
+    }
+
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     visited.insert(l.clone());
     let mut queue: std::collections::VecDeque<(Expr, String, usize)> =
@@ -476,6 +532,171 @@ fn justify_multi(
         }
     }
     None
+}
+
+/// Compose the ring normal-form plan as ONE `@Eq.trans` chain: the left side to
+/// the common normal form, the right side back down from it.
+///
+/// Every planned step is replayed through `rewrite_all` so each hop is a real
+/// law-application term; `s1`/`s2` come from `ring::plan_ring`, which fired only
+/// the laws in `laws`.
+fn ring_term(
+    lhs: &Expr,
+    rhs: &Expr,
+    laws: &[Law],
+    plan_rules: &[(String, crate::diff::RewriteRule)],
+    render: &dyn Fn(&Expr) -> String,
+    l: &str,
+    r: &str,
+    tc: &TermCtx,
+) -> Option<String> {
+    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+        let heads: Vec<String> = laws.iter().map(|l| format!("{}[{}]{}", l.rule.head, l.rev, l.post)).collect();
+        eprintln!("ring_term: {} laws {:?}", laws.len(), heads);
+    }
+    let (s1, s2) = match crate::ring::plan_ring(lhs, rhs, plan_rules) {
+        Some(p) => p,
+        None => {
+            if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                eprintln!("ring_term: plan failed | {:?} -> {:?}", lhs, rhs);
+            }
+            return None;
+        }
+    };
+    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+        eprintln!("ring_term: plan ok ({} + {} steps)", s1.len(), s2.len());
+    }
+    let mut cur = lhs.clone();
+    let mut acc = String::new();
+    for (step_idx, s) in s1.iter().enumerate() {
+        if std::env::var("QB_DEBUG_ROWS").is_ok() {
+            eprintln!(
+                "  step {step_idx}: rule {} pos {:?} cur {:?}",
+                s.rule, s.pos, cur
+            );
+        }
+        let Some((next, step)) = replay_ring_step(laws, s, &cur, tc) else {
+            if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                eprintln!(
+                    "ring_term: REPLAY FAILED lhs-side step {step_idx} (rule {}, pos {:?}) cur {cur:?}",
+                    s.rule, s.pos
+                );
+            }
+            return None;
+        };
+        acc = if acc.is_empty() {
+            step
+        } else {
+            format!("@Eq.trans _ ({l}) ({}) ({}) ({acc}) ({step})", render(&cur), render(&next))
+        };
+        cur = next;
+    }
+    let nf_expr = cur.clone();
+    let mut cur2 = rhs.clone();
+    let mut acc2 = String::new();
+    for s in &s2 {
+        let Some((next, step)) = replay_ring_step(laws, s, &cur2, tc) else {
+            if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                eprintln!("ring_term: REPLAY FAILED rhs-side step {:?}", s);
+            }
+            return None;
+        };
+        acc2 = if acc2.is_empty() {
+            step
+        } else {
+            format!("@Eq.trans _ ({r}) ({}) ({}) ({acc2}) ({step})", render(&cur2), render(&next))
+        };
+        cur2 = next;
+    }
+    // Both sides must reach the SAME literal normal form (the deterministic
+    // strategy lands there when the equality holds); otherwise the row stays
+    // unconfirmed rather than emit an ill-typed trans.
+    if !qubitick_pattern::expr_norm_eq(&nf_expr, &cur2) || nf_expr != cur2 {
+        return None;
+    }
+    let nf = render(&nf_expr);
+    let left_empty = acc.is_empty();
+    let right_empty = acc2.is_empty();
+    let left = if left_empty {
+        format!("Eq.refl ({l})")
+    } else {
+        acc
+    };
+    let right = if right_empty {
+        format!("Eq.refl ({r})")
+    } else {
+        format!("@Eq.symm _ _ _ ({acc2})")
+    };
+    if left_empty && right_empty {
+        return None; // unreachable: equal sides returned earlier
+    }
+    Some(if left_empty {
+        right
+    } else if right_empty {
+        left
+    } else {
+        format!("@Eq.trans _ ({l}) ({nf}) ({r}) ({left}) ({right})")
+    })
+}
+
+/// Replay one planned ring step: find the rewrite of `cur` under `laws[step.rule]`
+/// that reproduces `step.next`, and return it with its Lean term.
+fn replay_ring_step(
+    laws: &[Law],
+    step: &crate::ring::PlanStep,
+    cur: &Expr,
+    tc: &TermCtx,
+) -> Option<(Expr, String)> {
+    /* DIRECT REPLAY, not a second search. The planner already chose the law,
+       the position and computed the successor; re-binding the law at exactly
+       that position reproduces the successor deterministically, and the term is
+       built the same way the breadth-first search builds them (a bare law term,
+       or one closed by `@congrArg` when the rewrite sits at a proper subterm). */
+    let law = laws.get(step.rule)?;
+    let probe = at(cur, &step.pos);
+    // a `rev` step matched the law's RIGHT side (the assoc rebalance), so it
+    // binds there and produces the LEFT side; its term is the symm-wrapped law.
+    let (pat, tgt) = if step.rev {
+        (&law.tgt, &law.pat)
+    } else {
+        (&law.pat, &law.tgt)
+    };
+    let binds = match qubitick_pattern::bind_pat(pat, &probe) {
+        Some(b) => b,
+        None => {
+            if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                eprintln!(
+                    "  replay: BIND FAILED pos {:?} probe {:?} pat {:?} tgt {:?}",
+                    step.pos, probe, law.pat, law.tgt
+                );
+            }
+            return None;
+        }
+    };
+    let next = qubitick_pattern::expr_subst(tgt, &binds);
+    if !qubitick_pattern::expr_norm_eq(&next, &step.next) {
+        if std::env::var("QB_DEBUG_ROWS").is_ok() {
+            eprintln!(
+                "  replay: NEXT MISMATCH pos {:?} got {:?} want {:?}",
+                step.pos, next, step.next
+            );
+        }
+        return None;
+    }
+    let core = law_term(law, &binds, step.rev ^ law.rev, tc)?;
+    let term = if step.pos.is_empty() {
+        core
+    } else {
+        let hole_ctx =
+            qubitick_pattern::replace_at(cur, &step.pos, Expr::Var(HOLE.to_string()));
+        format!(
+            "@congrArg _ _ _ _ (fun {HOLE} => {}) ({core})",
+            lean_render(&hole_ctx, &|id| tc.resolve(id))
+        )
+    };
+    // the FULL rewritten state: the planned next sits at the planned position
+    let full = qubitick_pattern::replace_at(cur, &step.pos, next.clone());
+    Some((full, term))
 }
 
 /// Justify `lhs = rhs` with `rule`, directly or by congruence on a subterm.
@@ -724,6 +945,15 @@ fn instantiate_axiom(
         field
     } else {
         format!("{field} {}", rendered.join(" "))
+    };
+    // A theorem leaf's projection tail attaches after the applied arguments
+    // (`(T_BT_0_1.1.1.1 a b).1.1.2`); without arguments the paths chain.
+    let core = if rule.post.is_empty() {
+        core
+    } else if rendered.is_empty() {
+        format!("{core}{}", rule.post)
+    } else {
+        format!("({core}).{}", rule.post)
     };
     Some(if reversed {
         format!("@Eq.symm _ _ _ ({core})")
@@ -1062,11 +1292,14 @@ fn justify_hypothesis(
             head: term_name.to_string(),
             statement: hyp_ty.clone(),
             definitional: false,
+            post: String::new(),
         },
         pat: pat.clone(),
         tgt: tgt.clone(),
         vars: binders,
         rev,
+        post: String::new(),
+        tgt_subst: tgt.clone(),
     };
 
     let stripped_lhs = qubitick_pattern::expr_strip_parens(lhs);

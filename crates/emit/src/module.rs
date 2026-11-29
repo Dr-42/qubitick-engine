@@ -46,7 +46,7 @@ fn is_format_arrow(ctx: &Ctx, id: u32) -> bool {
 }
 
 /// Symbols used both bare (`\mathfrak{L}`) and applied (`\mathfrak{L}(t)`).
-fn dual_use_symbols(nodes: &[Node]) -> HashSet<u32> {
+pub fn dual_use_symbols(nodes: &[Node]) -> HashSet<u32> {
     let mut bare: HashSet<u32> = HashSet::new();
     let mut applied: HashSet<u32> = HashSet::new();
     let mut visit = |e: &Expr| collect_use(e, &mut bare, &mut applied);
@@ -296,7 +296,38 @@ fn split_refs(
 /// variant `g + FN_OFFSET` (Lean `X` → `X_fn`); bare uses stay `g` (`X`). Curry
 /// keeps the arity faithful: `L_fn : Prop → Prop` for unary, `→ Prop → Prop →`
 /// for a binary use, etc. (directive: deterministic lean-side polysymbol encoding).
-fn split_expr(
+
+/// Split a `Sema:` into its cases, mirroring the build side's
+/// `definition_cases`: a 2-ary CONNECTIVE-headed application separates the
+/// sections (the `∧` between `⊆ ⟺ …` and `a ∪ b := a Δ b Δ (a ∩ b)`), so each
+/// section registers as its own definitional rule under the same `[D.n]`.
+fn sema_cases(ctx: &Ctx, whole: &qubitick_model::Expr) -> Vec<qubitick_model::Expr> {
+    use qubitick_model::Expr as E;
+    fn split(ctx: &Ctx, e: &E, out: &mut Vec<E>) {
+        match e {
+            E::Apply(h, args)
+                if args.len() == 2
+                    && h.primary != qubitick_model::EQ_SYM
+                    && ctx
+                        .by_id(i64::from(h.primary))
+                        .is_some_and(|r| ctx.has_facet(&r.tex, qubitick_model::corpus::Facet::Connective)) =>
+            {
+                split(ctx, &args[0], out);
+                split(ctx, &args[1], out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    let mut parts: Vec<E> = Vec::new();
+    split(ctx, whole, &mut parts);
+    if parts.len() <= 1 {
+        vec![whole.clone()]
+    } else {
+        parts
+    }
+}
+
+pub fn split_expr(
     e: &mut Expr,
     dual: &HashSet<u32>,
     ctx: &Ctx,
@@ -2697,6 +2728,51 @@ fn emit_lean_text_impl(
         })
         .collect();
     let chain = build_chain(&axioms);
+    /* THE AXIOM LEAVES AS THE CLASS CHAIN CARRIES THEM: ONE enumeration, per leaf,
+       with the cumulative `ax_<k>` index each leaf occupies. The class emission
+       below and the rule table both use it — they must agree field for field, or
+       an emitted `R.ax_<k> …` application names the wrong law (A1.1's twelve
+       leaves once registered under the STATEMENT index, so every rule read
+       `R.ax_0`). */
+    let ax_leaves: Vec<(usize, Vec<(u32, Expr)>)> = {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        for entry in &chain {
+            let found = nodes
+                .iter()
+                .find(|n| matches!(n, Node::Axiom(x) if x.base.id == entry.id))
+                .and_then(|n| match n {
+                    Node::Axiom(a) => Some(a),
+                    _ => None,
+                });
+            let leaves: Vec<(u32, Expr)> = found
+                .map(|a| {
+                    a.statements
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(k, st)| {
+                            let all = qubitick_rewrite::rules::equation_leaves(ctx, st);
+                            let ls = qubitick_rewrite::rules::axiom_eq_leaves(ctx, st);
+                            if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                                eprintln!(
+                                    "emit ax: node {} stmt {k} leaves {}/{} stmt={:.110}",
+                                    entry.id,
+                                    ls.len(),
+                                    all.len(),
+                                    format!("{:?}", st)
+                                );
+                            }
+                            ls.into_iter()
+                                .map(move |leaf| ((k + 1) as u32, leaf))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push((idx, leaves.clone()));
+            idx += leaves.len();
+        }
+        out
+    };
     // The class's fields in order, as the emitted `class` carries them: a theorem's
     // proof may cite `R.ax_<k>` by number (the nullity bridge does), and that number
     // is the position here.
@@ -2717,22 +2793,22 @@ fn emit_lean_text_impl(
         opts.ground_chain
     };
 
-    for entry in &chain {
-        let Some(Node::Axiom(a)) = nodes
-            .iter()
-            .find(|n| matches!(n, Node::Axiom(x) if x.base.id == entry.id))
-        else {
-            continue;
-        };
-        for (k, stmt) in a.statements.iter().enumerate() {
-            // A CONJUNCTIVE statement is several laws on one line: the corpus
-            // cites whole-axiom lines (`[A1.1]` for every law of A.1's first
-            // statement), so each equation leaf registers as its own rule under
-            // the SAME citation — the same split `cite_rules` makes for the row
-            // check, or the emitter's justifier cannot apply any of the laws.
-            for leaf in qubitick_rewrite::rules::equation_leaves(ctx, stmt) {
-                rules.insert(entry.id, (k + 1) as u32, entry.offset + k, leaf.clone());
-            }
+    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+        eprintln!("emit: chain {} entries; ax_leaves {:?}", chain.len(), ax_leaves.iter().map(|(o, l)| (o, l.len())).collect::<Vec<_>>());
+    }
+    for (i, entry) in chain.iter().enumerate() {
+        // A CONJUNCTIVE statement is several laws on one line: the corpus
+        // cites whole-axiom lines (`[A1.1]` for every law of A.1's first
+        // statement), so each equation leaf registers as its own rule under
+        // the SAME citation — the same split `cite_rules` makes for the row
+        // check, or the emitter's justifier cannot apply any of the laws. The
+        // head is the leaf's CUMULATIVE `ax_<k>` index: the class that declares
+        // the fields (the ground) numbers them the same way.
+        let (offset, leaves) = &ax_leaves[i];
+        for (li, (line, leaf)) in leaves.iter().enumerate() {
+            // the KEY carries the axiom line the corpus cites (`[A4.3]`), the
+            // HEAD the leaf's cumulative `ax_<k>` index in the declared class
+            rules.insert(entry.id, *line, offset + li, leaf.clone());
         }
     }
     // Definitions are citable too: a step that IS the unfolding is closed by
@@ -2743,7 +2819,38 @@ fn emit_lean_text_impl(
             && let Some((tier, division)) = def_index.get(&d.symbol.primary)
             && let Some(FormBody::MacroExpr(sema)) = &d.d_block.form
         {
-            rules.insert_definition(tier, *division, sema.clone());
+            let cases = sema_cases(ctx, sema);
+            if std::env::var("QB_DEBUG_ROWS").is_ok() && d.base.name.contains("cup") {
+                let key = qubitick_rewrite::rules::CiteKey::Definition {
+                    tier: "BT.0".into(),
+                    n: 4,
+                };
+                eprintln!(
+                    "emit def cup: registering under {:?}/{}: {} cases; all(BT.0,4) before = {}",
+                    tier,
+                    division,
+                    cases.len(),
+                    rules.all(&key).len()
+                );
+            }
+            for mut case in cases {
+                // the same dual-use split the theorem statements get: a definition
+                // over an applied glyph must match the proof rows' own split, or
+                // the case never binds
+                split_expr(&mut case, &dual, ctx, &mut fn_names);
+                rules.insert_definition(tier, *division, case);
+                if std::env::var("QB_DEBUG_ROWS").is_ok() && d.base.name.contains("cup") {
+                    let key = qubitick_rewrite::rules::CiteKey::Definition {
+                        tier: "BT.0".into(),
+                        n: 4,
+                    };
+                    let seen = rules.all(&key);
+                    eprintln!("emit def cup: after insert all(BT.0,4) = {}", seen.len());
+                    for r in &seen {
+                        eprintln!("   case {:?}", r.statement);
+                    }
+                }
+            }
         }
     }
     // Cited theorems are declared as assumed lemmas (they are proven in their
@@ -2817,7 +2924,7 @@ let mut binder_prefix = String::new();
         thm_decls.push_str(&format!(
             "axiom {lemma} : {binder_prefix}{lean_stmt}\n"
         ));
-        rules.insert_theorem(tier, *division, lemma, s.clone());
+        qubitick_rewrite::rules::register_theorem_leaves(ctx, rules, tier, *division, &lemma, &s);
         // Collect the lemma's symbols into the frame so any fn-variant it uses
         // is declared.
         collect_extra.push(Node::Axiom(Axiom {
@@ -2952,16 +3059,15 @@ let mut binder_prefix = String::new();
         // emitted `class ISA` and nothing else. The theorem then sat inside
         // `section variable {R : Realm}` with `Realm` declared NOWHERE, and every
         // `R.ax_<k>` proof reference was `Unknown identifier \`R.ax_0\``.
-        for entry in &chain {
-            let Some(stmts) = chain_statements(&axioms, entry) else {
-                continue;
-            };
+        for (i, entry) in chain.iter().enumerate() {
+            let (offset, leaves) = &ax_leaves[i];
+            let leaf_only: Vec<Expr> = leaves.iter().map(|(_, l)| l.clone()).collect();
             chain_body.push_str(&emit_axiom_class(
                 ctx,
                 &entry.name,
-                &stmts,
+                &leaf_only[..],
                 entry.parent.as_deref(),
-                entry.offset,
+                *offset,
                 &fn_names,
                 &frame_sorts,
             ));
@@ -3028,7 +3134,9 @@ let mut binder_prefix = String::new();
                 if let Some(((tier, division), _)) =
                     thm_index.iter().find(|(_, (n, _))| n == &lemma)
                 {
-                    rules.insert_theorem(tier, *division, lemma, emitted);
+                    qubitick_rewrite::rules::register_theorem_leaves(
+                        ctx, rules, tier, *division, &lemma, &emitted,
+                    );
                 }
                 body.push_str(&text);
                 body.push('\n');
@@ -3377,6 +3485,33 @@ pub fn emit_ground_chain(
         })
         .collect();
     let chain = build_chain(&axioms);
+    /* The same per-leaf enumeration as the module path (emit_lean_text_impl):
+       the ground's classes and the rule table must number the `ax_<k>` fields
+       identically, or an emitted citation names the wrong law. */
+    let ax_leaves: Vec<(usize, Vec<(u32, qubitick_model::Expr)>)> = {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        for entry in &chain {
+            let leaves = axioms
+                .iter()
+                .find(|a| a.base.id == entry.id)
+                .map(|a| {
+                    a.statements
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(k, st)| {
+                            qubitick_rewrite::rules::axiom_eq_leaves(ctx, st)
+                                .into_iter()
+                                .map(move |leaf| ((k + 1) as u32, leaf))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            out.push((idx, leaves.clone()));
+            idx += leaves.len();
+        }
+        out
+    };
     let mut out = String::new();
     if !namespace.trim().is_empty() {
         out.push_str(&format!("namespace {namespace}\n\n"));
@@ -3436,16 +3571,15 @@ pub fn emit_ground_chain(
         out.push_str(&format!("  {field} : {ty}\n"));
     }
     out.push('\n');
-    for entry in &chain {
-        let Some(stmts) = chain_statements(&axioms, entry) else {
-            continue;
-        };
+    for (i, entry) in chain.iter().enumerate() {
+        let (offset, leaves) = &ax_leaves[i];
+        let leaf_only: Vec<Expr> = leaves.iter().map(|(_, l)| l.clone()).collect();
         out.push_str(&emit_axiom_class(
             ctx,
             &entry.name,
-            &stmts,
+            &leaf_only[..],
             entry.parent.as_deref(),
-            entry.offset,
+            *offset,
             &fn_names,
             &sorts,
         ));
@@ -3606,38 +3740,76 @@ fn reduce_field_statement(stmt: &Expr) -> Expr {
     out
 }
 
+/// `ax_<offset + k> : <lean>` — ONE field line of an axiom's class declaration,
+/// PUBLIC because the ground filler writes the same fields into a corpus's own
+/// prelude (crates/build/src/ground.rs): the corpus's shipped class shells are
+/// empty, and the emitted `R.ax_<k>` citations need the fields to exist.
+/// The `_fn`-split environment of a corpus's AXIOM statements: the dual-use ids
+/// they APPLY (`\mathfrak{L}(t)` keeps the bare glyph in the corpus text) and
+/// the `_fn` names their applied render closes with. The ground filler renders
+/// the same fields the emitter declares, so it needs the same split context.
+pub fn ax_fn_env(
+    ctx: &Ctx,
+    axioms: &[&qubitick_model::Axiom],
+) -> std::collections::HashMap<u32, String> {
+    let nodes: Vec<qubitick_model::Node> = axioms
+        .iter()
+        .map(|a| qubitick_model::Node::Axiom((*a).clone()))
+        .collect();
+    let dual = dual_use_symbols(&nodes);
+    let mut fn_names = std::collections::HashMap::new();
+    for a in axioms {
+        for stmt in &a.statements {
+            let mut s = stmt.clone();
+            split_expr(&mut s, &dual, ctx, &mut fn_names);
+        }
+    }
+    fn_names
+}
+
+pub fn render_axiom_field(
+    ctx: &Ctx,
+    fn_names: &std::collections::HashMap<u32, String>,
+    sorts: &HashSet<u32>,
+    leaf: &qubitick_model::Expr,
+    offset_k: usize,
+) -> String {
+    // Sort glyphs render as the carrier so a field's binder type matches the
+    // operator declarations (`Δ : Prop → Prop → Prop`).
+    let reduced = reduce_field_statement(leaf);
+    let base = crate::resolver_with_sorts(ctx, fn_names, sorts);
+    /* A FIELD OF THE STRUCTURE NAMES ITSELF BARE HERE.
+     *
+     * The corpus reaches a field through the instance it quantifies over — a D block
+     * says `Type: R.plus`, and a proof module writes `R.plus`. Inside the class that
+     * DECLARES the field there is no instance yet, so the field's own name is what
+     * the body says. This is the scaffold's only reading of the corpus's names, and it
+     * reads nothing into them: whatever follows the `R.` is used as written. */
+    let bare = |id: u32| -> String {
+        let name = base(id);
+        name.strip_prefix("R.").map(str::to_string).unwrap_or(name)
+    };
+    let lean = qubitick_lean::render(&reduced, &bare);
+    format!("  ax_{offset_k} : {lean}")
+}
+
 fn emit_axiom_class(
     ctx: &Ctx,
     name: &str,
-    statements: &[qubitick_model::Expr],
+    leaves: &[qubitick_model::Expr],
     parent: Option<&str>,
     offset: usize,
     fn_names: &std::collections::HashMap<u32, String>,
     sorts: &HashSet<u32>,
 ) -> String {
     let extends = parent.unwrap_or("ISA");
-    if statements.is_empty() {
+    if leaves.is_empty() {
         return format!("class {name} extends {extends} where\n\n");
     }
     let mut out = format!("class {name} extends {extends} where\n");
-    for (k, stmt) in statements.iter().enumerate() {
-        // Sort glyphs render as the carrier so a field's binder type matches the
-        // operator declarations (`Δ : Prop → Prop → Prop`).
-        let reduced = reduce_field_statement(stmt);
-        let base = crate::resolver_with_sorts(ctx, fn_names, sorts);
-        /* A FIELD OF THE STRUCTURE NAMES ITSELF BARE HERE.
-         *
-         * The corpus reaches a field through the instance it quantifies over — a D block
-         * says `Type: R.plus`, and a proof module writes `R.plus`. Inside the class that
-         * DECLARES the field there is no instance yet, so the field's own name is what
-         * the body says. This is the scaffold's only reading of the corpus's names, and it
-         * reads nothing into them: whatever follows the `R.` is used as written. */
-        let bare = |id: u32| -> String {
-            let name = base(id);
-            name.strip_prefix("R.").map(str::to_string).unwrap_or(name)
-        };
-        let lean = qubitick_lean::render(&reduced, &bare);
-        out.push_str(&format!("  ax_{} : {lean}\n", offset + k));
+    for (k, leaf) in leaves.iter().enumerate() {
+        out.push_str(&render_axiom_field(ctx, fn_names, sorts, leaf, offset + k));
+        out.push('\n');
     }
     out.push('\n');
     out

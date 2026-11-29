@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+/// Version of the axiom-class filler: a filler change must invalidate a cached
+/// ground (whose stamped inputs did not change), or the old empty shells survive.
+const FILL_VERSION: u32 = 1;
+
 /// `Qubitick/HL.lean` as shipped — THE ground, compiled into the engine. One file carries the whole
 /// contract (crates/build/src/prelude_contract.rs::REQUIRED); a project's own ground replaces exactly
 /// this file when `assemble` lays it over the base, which is why there is one and not two.
@@ -83,7 +87,7 @@ pub fn for_check(corpus: &Path) -> Result<PathBuf> {
     // test — must not share a ground, and the same corpus built twice must not inherit the files
     // of a `LeanDir` it has since changed.
     let dir = std::env::temp_dir().join(format!("qubitick-ground-{:016x}", key_of(corpus)));
-    let stamp = format!("{:016x}", stamp_of(corpus, canon.as_ref()));
+    let stamp = format!("{:016x}f{}", stamp_of(corpus, canon.as_ref()), FILL_VERSION);
     let stamp_file = dir.join("STAMP");
     let current = std::fs::read_to_string(&stamp_file).ok();
     if current.as_deref() == Some(stamp.as_str())
@@ -93,6 +97,10 @@ pub fn for_check(corpus: &Path) -> Result<PathBuf> {
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = assemble(corpus, canon.as_ref(), &dir)?;
+    /* THE CORPUS'S OWN CLASSES ARE FILLED FROM THE CORPUS (see `fill_axiom_classes`):
+       the shipped shells are empty, and the emitted `R.ax_<k>` citations need the
+       fields to exist. This mutates the assembled COPY, never the corpus's file. */
+    fill_axiom_classes(corpus, &dir)?;
     /* Name whose ground it was, and where the charter said it lives: the directory this compiled
        in is a temp copy, so an error that only said `/tmp/...` would send a reader to a file that
        is not theirs (crates/build/src/lean_check.rs::ensure_prelude names the module it compiled). */
@@ -172,6 +180,133 @@ fn collect_lean(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Everything ABOVE the base belongs to the project (Init, Mathlib, a previous development);
 /// the base itself is ours, and a missing declaration is reported by name and tier rather than
 /// surfacing as an unexplained error deep in a module.
+
+/// Fill the A-block axiom classes of the assembled ground with the corpus's own
+/// equation leaves, numbered cumulatively across the chain.
+///
+/// A corpus's shipped `HL.lean` declares the class chain as EMPTY shells (the
+/// corpus's `ax_<k>` fields are staged for a later round), while the emitter
+/// cites `R.ax_<k>` for every A-line law. The assembled ground is the engine's
+/// own copy, so the engine fills the shells from the corpus itself — the SAME
+/// per-leaf enumeration and the SAME blind `ax_<k>` indices the emitter
+/// registers its rules with (crates/emit/src/module.rs::ax_leaves), or an
+/// emitted citation names a field nothing declares.
+
+
+/// Replace every STANDING-ALONE occurrence of `word` in `s` (kept out of larger
+/// identifiers: `tau_0`, `infty_mathfrak_E` survive a `tau` / `mathfrak_E`
+/// pass).
+fn replace_word(s: &str, word: &str, to: &str) -> String {
+    let w = word.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < s.len() {
+        if s.as_bytes()[i..].starts_with(w) {
+            let before = i.checked_sub(1).and_then(|j| s.as_bytes().get(j)).copied();
+            let after = s.as_bytes().get(i + w.len()).copied();
+            let wc = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            if !before.is_some_and(wc) && !after.is_some_and(wc) {
+                out.push_str(to);
+                i += w.len();
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('?');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
+    let hl = src.join("Qubitick").join("HL.lean");
+    if !hl.is_file() {
+        return Ok(());
+    }
+    let mut text = std::fs::read_to_string(&hl)?;
+    let mut conn = qubitick_db::open_in_memory()?;
+    crate::ingest_corpus(&mut conn, corpus)?;
+    let scope = crate::walk_qbit(corpus)
+        .first()
+        .map(|f| crate::pipeline::scope_of_path(f))
+        .unwrap_or_else(|| crate::pipeline::scope_of_path(corpus));
+    let ctx = qubitick_ctx::build_ctx(&conn, &scope)?;
+    let loaded = crate::axioms::load_axiom_nodes(&conn, &ctx, &scope)?;
+    let axioms: Vec<&qubitick_model::Axiom> = loaded
+        .iter()
+        .filter_map(|n| match n {
+            qubitick_model::Node::Axiom(a) => Some(a),
+            _ => None,
+        })
+        .collect();
+    let fn_names = qubitick_emit::ax_fn_env(&ctx, &axioms);
+    let mut idx = 0usize;
+    for a in &axioms {
+        let leaves: Vec<qubitick_model::Expr> = a
+            .statements
+            .iter()
+            .flat_map(|s| qubitick_rewrite::rules::axiom_eq_leaves(&ctx, s))
+            .collect();
+        if leaves.is_empty() {
+            continue;
+        }
+        let marker = format!("class {} extends", a.base.name);
+        let Some(pos) = text.find(&marker) else { continue };
+        let Some(rel) = text[pos..].find("where") else { continue };
+        let at = pos + rel + "where".len();
+        // IDEMPOTENT: a ground that already declares its own `ax_` fields (a
+        // corpus that shipped them) is left alone — never fill twice.
+        let block_end = text[at..]
+            .find("\nclass ")
+            .map(|i| at + i)
+            .unwrap_or(text.len());
+        if text[at..block_end].contains("ax_") {
+            idx += leaves.len();
+            continue;
+        }
+        let mut fields = String::new();
+        let mut kept = 0usize;
+        for leaf in &leaves {
+            let mut line = qubitick_emit::render_axiom_field(
+                &ctx,
+                &fn_names,
+                &std::collections::HashSet::new(),
+                leaf,
+                idx + kept,
+            );
+            /* THE CARRIER NAMES ARE THE CLASS FIELDS' OWN: `mathfrak_E : {α : Sort u}
+               → α` is a stub FIELD, and inside the class body that field shadows the
+               base's `def mathfrak_E : Type := Prop` — so a binder written
+               `(a : mathfrak_E)` types `a` with the unresolved polymorphic field.
+               The body is typed over `Prop` (𝔈 ≡ Prop by the typedef), which is the
+               shape the pre-polymorphic grounds carried and Lean accepts. */
+            // The CARRIERS each read as `Prop` in the class body — as binder
+            // types, as explicit `α` arguments, everywhere they stand alone
+            // (word-boundary-guarded so `tau_0` and `infty_mathfrak_E` survive).
+            const CARRIERS: [&str; 6] = [
+                "mathbb_E_omega", "mathfrak_E_omega", "mathbb_E", "mathfrak_E",
+                "mathbb_V", "tau",
+            ];
+            for c in CARRIERS {
+                line = replace_word(&line, c, "Prop");
+            }
+            if line.contains(['{', '}']) {
+                continue; // defenceless against set syntax should never render one
+            }
+            fields.push_str(&line);
+            fields.push('\n');
+            kept += 1;
+        }
+        if kept == 0 {
+            continue;
+        }
+        text.insert_str(at, &format!("\n{fields}"));
+        idx += kept;
+    }
+    std::fs::write(&hl, text)?;
+    Ok(())
+}
+
 pub fn check(src: &Path, canon: Option<&crate::canon::Canon>) -> Result<()> {
     let module = canon
         .map(|c| c.lean_module.clone())

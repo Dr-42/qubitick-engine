@@ -20,6 +20,11 @@ pub struct AxRule {
     /// A DEFINITION: the step is the definition's unfolding, closed by `Eq.refl`
     /// (Lean's kernel conversion), not by applying a class field.
     pub definitional: bool,
+    /// A PROJECTION TAIL appended AFTER the applied arguments: a theorem leaf
+    /// under a conjunction is reached as `((T_BT_0_1.1.1.1) a b).1.1.2` — the
+    /// head holds the `∧`-path before the first `∀`, and this holds the path
+    /// after the last one. Empty for axiom fields and bare theorems.
+    pub post: String,
 }
 
 /// WHAT A CITATION NAMES, as a key: a statement of an axiom node, a definition, or a theorem.
@@ -60,6 +65,7 @@ impl RuleTable {
             head: format!("R.ax_{global_index}"),
             statement,
             definitional: false,
+            post: String::new(),
         });
     }
 
@@ -78,12 +84,23 @@ impl RuleTable {
                 head: String::new(),
                 statement,
                 definitional: true,
+                post: String::new(),
             });
     }
 
     /// Register an ASSUMED theorem (cited by `[T.<tier>.<n>]` and declared by name in this
     /// module) under the tier and number it is cited by.
-    pub fn insert_theorem(&mut self, tier: &str, n: u32, head: String, statement: Expr) {
+    /// Register an ASSUMED theorem (cited by `[T.<tier>.<n>]` and declared by name in this
+    /// module) under the tier and number it is cited by. `post` is the LEAF's
+    /// conjunction-projection tail (see [`AxRule::post`]).
+    pub fn insert_theorem(
+        &mut self,
+        tier: &str,
+        n: u32,
+        head: String,
+        statement: Expr,
+        post: String,
+    ) {
         self.by_cite
             .entry(CiteKey::Theorem {
                 tier: tier.to_string(),
@@ -94,6 +111,7 @@ impl RuleTable {
                 head,
                 statement,
                 definitional: false,
+                post,
             });
     }
 
@@ -114,21 +132,24 @@ impl RuleTable {
     /// wildcard a resolution by number has, and the reason a flat corpus keeps working. The
     /// matches are ordered by tier so the answer does not depend on hash order.
     pub fn all(&self, key: &CiteKey) -> Vec<AxRule> {
-        if let Some(v) = self.by_cite.get(key) {
-            return v.clone();
-        }
+        let exact: Vec<AxRule> = self.by_cite.get(key).cloned().unwrap_or_default();
         let (want_tier, n) = match key {
-            CiteKey::Definition { tier, n } => (tier, *n),
-            CiteKey::Theorem { tier, n } => (tier, *n),
-            CiteKey::AxiomLine { .. } => return Vec::new(),
+            CiteKey::Definition { tier, n } | CiteKey::Theorem { tier, n } => (tier, *n),
+            CiteKey::AxiomLine { .. } => return exact,
         };
+        let mut hits: Vec<(&String, &Vec<AxRule>)> = Vec::new();
         if !want_tier.is_empty() {
-            return Vec::new();
-        }
-        let mut hits: Vec<(&String, &Vec<AxRule>)> = self
-            .by_cite
-            .iter()
-            .filter_map(|(k, v)| match k {
+            // A TIERED cite covers only the cited node and the SUB-NODES under
+            // it (`D.BT.0.4` -> `D.BT.0.4.2`, the block precedent).
+            hits.extend(self.by_cite.iter().filter_map(|(k, v)| match k {
+                CiteKey::Definition { tier, n: on } if key_is_definition(key)
+                    && division_prefix(want_tier, n, tier, *on) => Some((tier, v)),
+                CiteKey::Theorem { tier, n: on } if key_is_theorem(key)
+                    && division_prefix(want_tier, n, tier, *on) => Some((tier, v)),
+                _ => None,
+            }));
+        } else {
+            hits.extend(self.by_cite.iter().filter_map(|(k, v)| match k {
                 CiteKey::Definition { tier, n: other } if *other == n && key_is_definition(key) => {
                     Some((tier, v))
                 }
@@ -136,10 +157,57 @@ impl RuleTable {
                     Some((tier, v))
                 }
                 _ => None,
-            })
-            .collect();
+            }));
+        }
         hits.sort_by(|a, b| a.0.cmp(b.0));
-        hits.into_iter().flat_map(|(_, v)| v.iter().cloned()).collect()
+        let mut out = exact;
+        for (_, v) in hits {
+            for r in v {
+                if !out
+                    .iter()
+                    .any(|o| format!("{:?}", o.statement) == format!("{:?}", r.statement))
+                {
+                    out.push(r.clone());
+                }
+            }
+        }
+        out
+    }
+
+
+    /// EVERY axiom-leaf rule, for the ambient context: a row that cites an
+    /// axiom line may also step with the OTHER axioms' equations — the axioms
+    /// are the theory's ambient assumptions, and the corpus cites the relevant
+    /// construction (`A3.1`, `A5.1`) while the ring algebra stays implicit.
+    pub fn axiom_ambient(&self) -> Vec<AxRule> {
+        let mut out: Vec<AxRule> = Vec::new();
+        for (k, v) in &self.by_cite {
+            if let CiteKey::AxiomLine { .. } = k {
+                out.extend(v.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// THE FULL AMBIENT: the axiom leaves plus the THEOREM leaves. A row that
+    /// cites an axiom line may also step with the corpus's theorems — the
+    /// \(`ℛ ∩ 𝔏` = `𝔏 ∩ ℛ`\) swap under `[A3.1, D.BT.0.4]` is T.BT.0.1's
+    /// commutativity conjunct, which the row does not cite but the corpus means.
+    pub fn ambient(&self) -> Vec<AxRule> {
+        let mut out: Vec<AxRule> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for (k, v) in &self.by_cite {
+            if matches!(k, CiteKey::AxiomLine { .. } | CiteKey::Theorem { .. }) {
+                for r in v {
+                    let key = format!("{:?}", r.statement);
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                        out.push(r.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -168,6 +236,22 @@ pub fn strip_binders(e: &Expr) -> (Vec<String>, Expr) {
     }
 }
 
+
+/// Whether a cited division `(tier, n)` covers a node's division — THE BLOCK
+/// PRECEDENT: the corpus cites `D.BT.0.4` for a definition block whose glyphs
+/// live in sub-numbered nodes (`D.BT.0.4.2`), so a cite covers its own node and
+/// every node under it. An exact cite (`A3.1`, `D.BT.0.7`) matches only itself;
+/// a flat cite (`[D.5]`) matches by number, as a flat corpus writes it.
+pub fn division_prefix(tier: &str, n: u32, key_tier: &str, key_n: u32) -> bool {
+    if tier.is_empty() {
+        // Flat cite: the node's own number (the LAST segment).
+        return n == key_n;
+    }
+    let full = format!("{key_tier}.{key_n}");
+    let prefix = format!("{tier}.{n}");
+    full == prefix || full.strip_prefix(&prefix).is_some_and(|tail| tail.starts_with('.'))
+}
+
 /// Whether a key names a definition (the empty-tier wildcard only gathers same-kind entries).
 fn key_is_definition(key: &CiteKey) -> bool {
     matches!(key, CiteKey::Definition { .. })
@@ -193,11 +277,26 @@ pub fn equation_leaves(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> Vec
             out
         }
         E::Apply(h, args) if h.primary == qubitick_model::EQ_SYM && args.len() == 2 => {
-            vec![e.clone()]
+            // A bare-VARIABLE left side is a claim, not a law: `^+(t) = ^+(s)
+            // \implies t = s` and `\forall P : \mathfrak E, P \subseteq \tau
+            // \implies (... = \tau)` (both in A.3) would license `t \to s` /
+            // `P \to \tau` everywhere — a renaming rule that flooded the
+            // justifier's frontier. An equation over an OPERATOR is a law.
+            if matches!(args[0], E::Var(_)) {
+                Vec::new()
+            } else {
+                vec![e.clone()]
+            }
         }
         E::Apply(h, args) if args.len() == 2 && is_implication(ctx, h.primary) => {
             equation_leaves(ctx, &args[1])
         }
+        // A DISJUNCTION of equations is a claim, not a law: `e \cap \mathfrak L
+        // = e \vee e \cap \mathfrak L = \emptyset` (A.5) and the `\implies`-
+        // consequent `x = \emptyset \vee x = e` (A.1) must not license either
+        // side unconditionally — `x \to \emptyset` turned every subterm into
+        // the empty element and the justifier's frontier died in one step.
+        E::Apply(h, args) if args.len() == 2 && is_disjunction(ctx, h.primary) => Vec::new(),
         E::Apply(_, args) if args.len() == 2 => {
             let mut out = equation_leaves(ctx, &args[0]);
             out.extend(equation_leaves(ctx, &args[1]));
@@ -216,7 +315,322 @@ fn is_implication(ctx: &qubitick_ctx::Ctx, id: u32) -> bool {
     })
 }
 
+/// Whether the glyph tex is one of the disjunction spellings the corpus writes
+/// (`\vee`, `\lor`). Matched by tex, not id.
+fn is_disjunction(ctx: &qubitick_ctx::Ctx, id: u32) -> bool {
+    ctx.by_id(id as i64)
+        .is_some_and(|r| matches!(r.tex.as_str(), r"\vee" | r"\lor"))
+}
+
+/// Register a theorem under its citation: ONE rule per equation leaf of its
+/// statement — a conjunctive theorem is several laws on one line, like an axiom
+/// statement — each headed by the lemma name plus the `∧`-projection path that
+/// reaches it (`T_BT_0_1.1.1.1` with post `.1.1.2` for `a ∩ b = b ∩ a`). The same
+/// split `cite_rules` makes, or the emit's justifier could never apply any law
+/// the theorem states. A leaf the projections cannot reach (under an
+/// implication) is left unregistered — no honest term exists for it.
+pub fn register_theorem_leaves(
+    ctx: &qubitick_ctx::Ctx,
+    table: &mut RuleTable,
+    tier: &str,
+    n: u32,
+    lemma: &str,
+    stmt: &Expr,
+) {
+    let leaves = equation_leaves(ctx, stmt);
+    if leaves.is_empty() {
+        table.insert_theorem(tier, n, lemma.to_string(), stmt.clone(), String::new());
+        return;
+    }
+    // ONLY a real conjunction offers the `.1`/`.2` projections: a leaf under an
+    // implication or another operator has no term reachable this way, so its
+    // rule is not registered (an assumed implication would need its premise).
+    let is_and = |id: u32| {
+        ctx.by_id(id as i64)
+            .is_some_and(|r| matches!(r.tex.as_str(), r"\wedge" | r"\land"))
+    };
+    for leaf in leaves {
+        let Some((pre, post)) = theorem_leaf_path(stmt, &leaf, &is_and) else {
+            continue;
+        };
+        let head = if pre.is_empty() {
+            lemma.to_string()
+        } else {
+            format!("{lemma}{pre}")
+        };
+        table.insert_theorem(tier, n, head, leaf, post);
+    }
+}
+
 /// Whether a key names a theorem.
 fn key_is_theorem(key: &CiteKey) -> bool {
     matches!(key, CiteKey::Theorem { .. })
+}
+
+/// THE EQUATION LEAVES OF AN AXIOM STATEMENT THAT A CLASS FIELD MAY CARRY.
+///
+/// Both sides of the ax-field contract use this exact enumeration: the ground
+/// declares `ax_<k>` per leaf (cumulative across the axiom chain) and the
+/// justifier's table registers the leaf under the same index — the same filter
+/// and order, or an emitted `R.ax_<k> …` application names the wrong field.
+/// The filter is `equation_rule`'s: an equality whose left side is an operator
+/// (a bare-variable left side is a claim, not a law) and whose sides differ.
+pub fn axiom_eq_leaves(
+    ctx: &qubitick_ctx::Ctx,
+    statement: &qubitick_model::Expr,
+) -> Vec<qubitick_model::Expr> {
+    let mut out = Vec::new();
+    for leaf in equation_leaves(ctx, statement) {
+        if is_field_law(&leaf) && !field_has_odd_symbols(ctx, &leaf) {
+            out.push(leaf);
+        }
+    }
+    out
+}
+
+/// A field is written in the ground's own vocabulary: every symbol it names must
+/// be a stub field the prelude declares (`𝔏`, `tick`, `ℛ`, …), the ring cell, or
+/// the carriers. The `|𝔼|`/`⟨𝔼⟩_Δ`/`ℵ₀` shapes name things no stub carries —
+/// and a bare nullary equation is a definitional fact, not a law — so those
+/// leaves are left out of both the class and the rule table.
+fn field_has_odd_symbols(ctx: &qubitick_ctx::Ctx, leaf: &qubitick_model::Expr) -> bool {
+    use qubitick_model::Expr as E;
+    fn idents(e: &E, out: &mut Vec<u32>) {
+        match e {
+            E::Sym(s) => out.push(s.primary),
+            E::Apply(h, args) => {
+                out.push(h.primary);
+                for a in args {
+                    idents(a, out);
+                }
+            }
+            E::Binder(_, bs, b) => {
+                for bd in bs {
+                    idents(&bd.ty, out);
+                }
+                idents(b, out);
+            }
+            E::Bracket(_, els) | E::Set(els) | E::Vector(els) => {
+                for a in els {
+                    idents(a, out);
+                }
+            }
+            E::Recursor(s, cases) => {
+                idents(s, out);
+                for (_, b) in cases {
+                    idents(b, out);
+                }
+            }
+            E::Matrix(rows) => {
+                for r in rows {
+                    for x in r {
+                        idents(x, out);
+                    }
+                }
+            }
+            E::Var(_) => {}
+        }
+    }
+    let mut ids = Vec::new();
+    idents(leaf, &mut ids);
+    for id in ids {
+        if id == qubitick_model::EQ_SYM || id >= 1_000_000_000 {
+            continue; // the `=`, and the emitter's `_fn` variants of declared glyphs
+        }
+        let tex = ctx.by_id(i64::from(id)).map(|r| r.tex.as_str());
+        let odd = matches!(
+            tex,
+            Some(
+                r"|" | r"\langle_{\Delta}" | r"\aleph_0" | r"\mathfrak{E}_{<\omega}"
+                    | r"\mathbb{E}_{<\omega}" | r"\tau_0"
+            )
+        );
+        if odd {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a leaf speaks ONLY the ring cell — `Δ`, `∩`, `∅`, `𝒦`, the carriers
+/// `𝔈`/`𝔼` and the bound identifiers — the vocabulary the class body can type.
+///
+/// conversion.md's floor: only the ring operations, the top and the formations
+/// are primitive. Everything else is Sema-constructed, and a class field for it
+/// would apply the polymorphic stub operators (`𝔏 (tick t)`) whose `α` cannot
+/// be inferred inside the class body — Lean answers `CoeFun`. Both sides of the
+/// ax-field contract (the ground and the rule table) enumerate through this
+/// filter, so the indices stay aligned.
+pub fn ring_cell_only(ctx: &qubitick_ctx::Ctx, leaf: &qubitick_model::Expr) -> bool {
+    use qubitick_model::Expr as E;
+    fn idents(e: &E, out: &mut Vec<u32>) {
+        match e {
+            E::Sym(s) => out.push(s.primary),
+            E::Apply(h, args) => {
+                out.push(h.primary);
+                for a in args {
+                    idents(a, out);
+                }
+            }
+            E::Binder(_, bs, b) => {
+                for bd in bs {
+                    idents(&bd.ty, out);
+                }
+                idents(b, out);
+            }
+            E::Bracket(_, els) | E::Set(els) | E::Vector(els) => {
+                for a in els {
+                    idents(a, out);
+                }
+            }
+            E::Recursor(s, cases) => {
+                idents(s, out);
+                for (_, b) in cases {
+                    idents(b, out);
+                }
+            }
+            E::Matrix(rows) => {
+                for r in rows {
+                    for x in r {
+                        idents(x, out);
+                    }
+                }
+            }
+            E::Var(_) => {}
+        }
+    }
+    let mut ids = Vec::new();
+    idents(leaf, &mut ids);
+    let mut bad: Vec<String> = Vec::new();
+    for id in ids {
+        if id == qubitick_model::EQ_SYM {
+            continue; // the `=` the law itself is written with
+        }
+        let tex = ctx
+            .by_id(i64::from(id))
+            .map(|r| r.tex.as_str())
+            // The emitter's dual-use split rewrites an APPLIED glyph to its
+            // `_fn` variant (Δ_fn = Δ + FN_OFFSET), which is no symbol of the
+            // corpus; the field it names is still the ring cell's.
+            .or_else(|| {
+                (id >= 1_000_000_000)
+                    .then(|| ctx.by_id(i64::from(id - 1_000_000_000)))
+                    .flatten()
+                    .map(|r| r.tex.as_str())
+            });
+        if std::env::var("QB_DEBUG_ROWS").is_ok() {
+            bad.push(format!("{id}={tex:?}"));
+        }
+        let ok = matches!(
+            tex,
+            Some(
+                r"\Delta" | r"\cap" | r"\emptyset" | r"\varnothing" | r"\mathcal{K}"
+                    | r"\mathbb{E}" | r"\mathfrak{E}" | r"\mathbb{E}_{<\omega}"
+                    | r"\mathfrak{E}_{<\omega}"
+            )
+        );
+        if !ok {
+            if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                eprintln!("axleaf ring-fail texs {:?}", bad);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a statement is a field-carrying equation (operator left side, sides
+/// distinct) — the predicate the ground and the table share.
+pub fn is_field_law(leaf: &qubitick_model::Expr) -> bool {
+    use qubitick_model::Expr as E;
+    // A bare equation is a DEFINITIONAL fact, not a law a proof may cite: the
+    // class field for it would name nullary machinery the ground cannot type
+    // (`|𝔼| = ℵ₀` applies the two-arg bar once and elaborates `CoeFun`).
+    if !matches!(leaf, E::Binder(qubitick_model::BinderKind::Forall, _, _)) {
+        return false;
+    }
+    let (_vars, body) = strip_binders(leaf);
+    let E::Apply(head, args) = &body else { return false };
+    if head.primary != qubitick_model::EQ_SYM || args.len() != 2 {
+        return false;
+    }
+    if matches!(args[0], E::Var(_)) {
+        return false; // a bare-variable left side is a claim, not a law
+    }
+    if expr_has_set(leaf) {
+        return false; // set-builder / matrix machinery: no ground field can carry it yet
+    }
+    !qubitick_pattern::expr_norm_eq(&args[0], &args[1])
+}
+
+/// Whether an expression contains a set / bracket / matrix / vector literal — a
+/// class field cannot carry those until the corpus's set machinery lands, and
+/// BOTH sides of the ax-field contract (the ground and the rule table) must
+/// agree on which leaves are fields.
+fn expr_has_set(e: &qubitick_model::Expr) -> bool {
+    use qubitick_model::Expr as E;
+    match e {
+        E::Set(_) | E::Bracket(_, _) | E::Matrix(_) | E::Vector(_) => true,
+        E::Apply(_, args) => args.iter().any(expr_has_set),
+        E::Binder(_, bs, body) => {
+            bs.iter().any(|b| expr_has_set(&b.ty)) || expr_has_set(body)
+        }
+        E::Recursor(s, cases) => expr_has_set(s) || cases.iter().any(|(_, b)| expr_has_set(b)),
+        _ => false,
+    }
+}
+
+/// THE TERM PATH FROM A THEOREM'S DECLARED STATEMENT TO ONE OF ITS EQUATION
+/// LEAVES, as a Lean projection chain with the leaf's `∀`-applications between
+/// the two halves: `T_BT_0_1.1.1.1 a b).1.1.2` proves `a ∩ b = b ∩ a` from the
+/// assumed conjunction `∧ (∧ (∧ (∀ a b, ∧ …) _) _) _`.
+///
+/// Returns `(pre, post)` — `pre` is the `∧`-path before the first `∀`, `post`
+/// the path after the last one, so a call site renders `((lemma{pre}) args){post}`.
+/// Returns `None` when the leaf is not reachable by `∧`- and `∀`-navigation
+/// alone: a leaf under an implication or disjunction has no term this engine can
+/// build (applying the assumed implication would need a proof of its premise).
+pub fn theorem_leaf_path(
+    stmt: &Expr,
+    leaf: &Expr,
+    is_and: &dyn Fn(u32) -> bool,
+) -> Option<(String, String)> {
+    let (_vars, want) = strip_binders(leaf);
+    let mut pre = String::new();
+    let mut post = String::new();
+    let mut seen_binder = false;
+    let mut cur = stmt.clone();
+    loop {
+        if qubitick_pattern::expr_norm_eq(&cur, &want) {
+            return Some((pre, post));
+        }
+        match &cur {
+            Expr::Binder(_, binders, body) => {
+                // The `∀` arguments of the leaf are applied HERE — between the
+                // two projection halves. Only one binder group is representable
+                // in `(lemma{pre} args){post}`; a leaf whose path interleaves
+                // binders and conjunctions is left unregistered.
+                if seen_binder {
+                    return None;
+                }
+                seen_binder = true;
+                cur = (**body).clone();
+            }
+            Expr::Apply(h, args) if args.len() == 2 && is_and(h.primary) => {
+                let target = if contains_leaf(&args[0], &want) { 0 } else { 1 };
+                (if seen_binder { &mut post } else { &mut pre })
+                    .push_str(if target == 0 { ".1" } else { ".2" });
+                cur = args[target].clone();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `leaf` occurs in `e` (as the whole expression or a proper subterm).
+fn contains_leaf(e: &Expr, leaf: &Expr) -> bool {
+    if qubitick_pattern::expr_norm_eq(e, leaf) {
+        return true;
+    }
+    e.children().iter().any(|c| contains_leaf(c, leaf))
 }

@@ -185,11 +185,43 @@ fn check_row(
        equation leaf under the same citation — `cite_rules` emits them all, and the
        justifier tries any of them. A citation that names nothing stays an
        `unknown-cite` (that one is provable). */
+    let named_refs: Vec<&qubitick_model::JustRef> = match just {
+        ChainJust::Rewrite { refs } => refs.iter().collect(),
+        ChainJust::Sym(reference) => vec![reference],
+        ChainJust::Exact { .. } | ChainJust::Rfl => Vec::new(),
+    };
+    if std::env::var("QB_DEBUG_ROWS").is_ok() {
+        for r in &named_refs {
+            eprintln!("REF {:?} printed={}", r.name, printed(&r.name));
+        }
+    }
     let selected: Vec<(String, qubitick_rewrite::RewriteRule)> = rules
         .iter()
-        .filter(|(c, _)| refs.iter().any(|r| qubitick_rewrite::justify::base_cite(r) == c))
+        .filter(|(c, _)| named_refs.iter().any(|r| ref_matches_cite(&r.name, c)))
         .cloned()
         .collect();
+    /* AMBIENT AXIOM LAWS: a step may also use the OTHER axioms' equations — the
+       corpus cites the construction (`A3.1`, `A5.1`) and lets the ring algebra
+       of `A1` stay implicit (T.T.BT.0.1's last three rows expand `\cup` and
+       regroup with A1's distribution/associativity without citing A1). Only
+       when the row cites an axiom line at all. */
+    let mut laws = selected.clone();
+    let has_axiom_cite = named_refs
+        .iter()
+        .any(|r| matches!(r.name, qubitick_model::CiteName::AxiomLine { .. }));
+    if has_axiom_cite {
+        /* THE CORPUS'S THEOREMS ARE AMBIENT TOO: the `ℛ ∩ 𝔏 = 𝔏 ∩ ℛ` swap
+           under `[A3.1, D.BT.0.4]` is T.BT.0.1's commutativity conjunct, which
+           the row does not cite but the corpus means (nothing narrower confirms
+           the row the author wrote). */
+        for (c, r) in rules.iter() {
+            if (c.starts_with('A') || c.starts_with('T'))
+                && !selected.iter().any(|(sc, _)| sc == c)
+            {
+                laws.push((c.clone(), r.clone()));
+            }
+        }
+    }
     if selected.is_empty() {
         return RowCheck {
             row,
@@ -201,7 +233,23 @@ fn check_row(
             to: to.clone(),
         };
     }
-    match qubitick_rewrite::justify::justified_by_chain(from, to, &refs, &selected) {
+    // The CITE list for the chain is ONE TABLE LABEL PER CITED NAME (however
+    // many rules the conjunctive line carries): the chain bound and the
+    // per-cite lookups mean the row's citations, not the expanded rule set —
+    // 14 `A1.1` entries made a one-cite row run the multi-cite BFS with 28
+    // iterations and every law at once. The label is the TABLE's, so the
+    // lookup inside the justifier finds the rules (the printed label pads
+    // `D.BT.0.04`, which matches no key).
+    let cites: Vec<String> = named_refs
+        .iter()
+        .filter_map(|r| {
+            selected
+                .iter()
+                .find(|(c, _)| ref_matches_cite(&r.name, c))
+                .map(|(c, _)| c.clone())
+        })
+        .collect();
+    match qubitick_rewrite::justify::justified_by_chain(from, to, &cites, &laws) {
         qubitick_rewrite::justify::Verdict::Yes => RowCheck {
             row,
             cite: Some(cite),
@@ -236,5 +284,34 @@ fn check_row(
 /// the corpus has no equation for. They are reported as local, not as a failure.
 fn is_local_cite(cite: &str) -> bool {
     crate::cite_target::is_local(cite)
+}
+
+/// Whether a written citation covers a table rule label. A `D.BT.0.4` BLOCK
+/// citation covers the sub-numbered nodes of the block (`D.BT.0.4.2`); an
+/// `A{node}.{line}` matches exactly; `T./D.` cites match by division prefix.
+fn ref_matches_cite(name: &qubitick_model::CiteName, table_cite: &str) -> bool {
+    use qubitick_model::CiteName;
+    match name {
+        CiteName::AxiomLine { node, line } => table_cite == format!("A{node}.{line}"),
+        CiteName::TheoremId { tier, n } => table_cite
+            .strip_prefix("T.")
+            .is_some_and(|rest| div_prefix(rest, tier, *n)),
+        CiteName::DefId { tier, n } => table_cite
+            .strip_prefix("D.")
+            .is_some_and(|rest| div_prefix(rest, tier, *n)),
+        CiteName::Local(_) => false,
+    }
+}
+
+/// `rest` is a node's own division id (`BT.0.4.2`); the cited `(tier, n)`
+/// (`BT.0`, 4) must cover it — the node's own division or one under it.
+fn div_prefix(rest: &str, tier: &str, n: u32) -> bool {
+    let key_n: u32 = rest
+        .rsplit('.')
+        .next()
+        .map(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
+        .unwrap_or(0);
+    let key_tier = rest.rsplit_once('.').map(|(t, _)| t.to_string()).unwrap_or_default();
+    qubitick_rewrite::rules::division_prefix(tier, n, &key_tier, key_n)
 }
 

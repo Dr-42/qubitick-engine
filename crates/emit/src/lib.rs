@@ -14,6 +14,8 @@ pub use module::{
 };
 
 /// Resolve a symbol id to its declared Lean name (falls back to `s{id}`).
+pub use module::{ax_fn_env, render_axiom_field};
+
 pub fn lean_name_of(ctx: &qubitick_ctx::Ctx, id: u32) -> String {
     ctx.by_id(id as i64)
         .map(|r| r.lean_name.clone())

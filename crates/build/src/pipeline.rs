@@ -739,7 +739,7 @@ pub fn emit_file_with(
     }
     let mut rules = qubitick_rewrite::RuleTable::new();
     for ((tier, div), (name, stmt)) in &thm_index {
-        rules.insert_theorem(tier, *div, name.clone(), stmt.clone());
+        qubitick_rewrite::rules::register_theorem_leaves(ctx, &mut rules, tier, *div, name, stmt);
     }
     // Load the definitional rules into the RuleTable (built ONCE per scope and
     // cached: deriving them runs a Debug-format + re-parse per definition).

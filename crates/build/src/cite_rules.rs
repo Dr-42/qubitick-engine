@@ -62,11 +62,19 @@ pub fn cite_rules(ctx: &Ctx, conn: &qubitick_db::Db) -> Result<Vec<CiteRule>> {
         let Some(FormBody::MacroExpr(sema)) = &definition.d_block.form else {
             continue;
         };
-        if let Some(rule) = equation_rule(sema) {
-            out.push(CiteRule {
-                cite: crate::cite_target::label_of_division(&loaded.tier, loaded.division),
-                rule,
-            });
+        // A Sema written as CASES (`⊆ ⟺ … ∧ a ∪ b := a Δ b Δ (a ∩ b)`) is one
+        // equation per section, like `definition_cases` splits the DB rows: the
+        // whole wedge is not a rewrite, and the row citing `[D.BT.0.4]` for the
+        // `∪`-step needs the `∪`-case.
+        for case in crate::axioms::definition_cases(ctx, sema.clone()) {
+            if let Some(rule) = equation_rule(&case) {
+                out.push(CiteRule {
+                    // The node's OWN id (`D.BT.0.4.2`): the row check matches it to
+                    // a BLOCK citation (`D.BT.0.4`) by division prefix.
+                    cite: format!("D.{}.{}", loaded.tier, loaded.division),
+                    rule,
+                });
+            }
         }
     }
 
@@ -74,7 +82,12 @@ pub fn cite_rules(ctx: &Ctx, conn: &qubitick_db::Db) -> Result<Vec<CiteRule>> {
         if header.node_type != NodeKind::Theorem {
             continue;
         }
-        let Some(division) = crate::axioms::division_of_filename(&header.filename) else {
+        // THE DB ROW IS THE AUTHORITY: `authored` is the number the header wrote
+        // (`T.BT.0.1` -> 1) and the filename convention (`T_T_BT_0_1_<name>`) only
+        // covers headerless files. Reading the FIRST digit run off a BT filename
+        // yields the stratum (`T_T_BT_0_1_*` starts with `0`), which made every
+        // theorem rule vanish from the table (the same precedent as axioms.rs).
+        let Some(division) = header.authored.map(|a| a as u32).or_else(|| crate::axioms::division_of_filename(&header.filename)) else {
             continue;
         };
         let Some(cited) =

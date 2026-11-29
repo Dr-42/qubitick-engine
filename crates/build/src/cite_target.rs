@@ -226,7 +226,13 @@ pub fn rule_of_cite(
                 _ => return None,
             };
             let header = resolve(&headers, scope, kind, &tier, number)?;
-            let division = division_of_filename(&header.filename)?;
+            // The authored number, as axioms.rs reads a division (`T.BT.0.1` -> 1); the
+            // filename convention breaks on `T_T_BT_0_1_*`, whose first digit run is the
+            // stratum's 0.
+            let division = header
+                .authored
+                .map(|a| a as u32)
+                .or_else(|| division_of_filename(&header.filename))?;
             match kind {
                 NodeKind::Definition => {
                     let loaded = crate::axioms::load_definition_nodes(conn, ctx, scope)
