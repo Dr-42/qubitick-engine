@@ -346,6 +346,23 @@ def rewrite_in_binders(tex: str) -> str:
 
 def normalize(tex: str) -> str:
     """Strip LaTeX scaffolding that carries no mathematical content."""
+    # THE CORPUS'S GROUP BRACKETS ARE PARENS: `\Bigl[ ... \Bigr]` (A.1's law
+    # block, T.BT.1.3's statement) is grouping, but the engine's `[` is an
+    # ARGUMENT list (`SYMBOL [a, b]`) — a `[ ( \forall ...` after a comma read
+    # as an argument list and refused ("expected ',' or ')' in argument list").
+    # Convert the bracket GROUP to a paren group FIRST, so SIZING below strips
+    # the \Bigl/\Bigr and a plain `( ... )` remains. Commutators `[S, T]` and
+    # intervals `[0, 1]` are NOT groups and stay (handled below).
+    tex = tex.replace(r"\Bigl[", r"\Bigl(").replace(r"\Bigr]", r"\Bigr)")
+    tex = tex.replace(r"\bigl[", r"\bigl(").replace(r"\bigr]", r"\bigr)")
+    # The corpus's unique-exists binder is `\exists!\, x \in S :` with a thin
+    # space; `SPACE`'s `\,` alternative needs a word boundary after the comma
+    # and MISSES it here (a space follows). Stripped FIRST so every later rule
+    # sees `\exists! ` — rewrite_typed's binder guard reads `\exists` + var +
+    # `\in` at the pre-end, and a `\exists!\,` pre does not match, turning the
+    # `:` into a TYPE ANNOTATION (measured: T_BT_0_2's `\exists! t_x \in \tau
+    # \in (\|x\| = t_x)`).
+    tex = tex.replace(r"\exists!\,", r"\exists! ")
     tex = SIZING.sub("", tex)
     tex = TEXT.sub(r"\1", tex)
     # THIN-SPACE PRODUCTS the generator writes with `\,`: `s_1(e)\,\partial e` and
@@ -354,9 +371,16 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"(?<=[a-z)\]])\s*\\,\s*(?=\\|[a-z]|\d)", lambda m: " \\cdot ", tex)
     tex = SPACE.sub(" ", tex)
     tex = re.sub(r"\\tfrac|\\dfrac", r"\\frac", tex)
+    # A BRACKET SORT IS A MOD: `\mathbb{C}[X]` (M.BT.2.2, T.BT.2.3) and
+    # `\mathbb{R}[X]`, `\mathbb{Q}[\mathbb{V}]` (T.BT.1.3's statement) — the
+    # engine's `SYMBOL [arg]` is an ARGUMENT list, and a bracket after a symbol
+    # refused ("expected ',' or ')' in argument list"). The polynomial ring
+    # reads as the modded glyph `\mathbb{C}_{X}`: one declared symbol, the same
+    # content the corpus names.
+    tex = re.sub(r"(\\[A-Za-z]+\{[A-Za-z]+\})\[([A-Za-z\\{}]+)\]", r"\1_{\2}", tex)
     # a unary `+1` (`(\mathbb{N}, 0, +1, \le)`, `\sigma(0) = +1`) reads to
     # the engine as `+` applied to `1` — the number stands for itself
-    tex = re.sub("([,(= ])" + chr(92) + "+(" + chr(92) + "d)",
+    tex = re.sub("([,(={ ])" + chr(92) + "+(" + chr(92) + "d)",
                  lambda m: m.group(1) + m.group(2), tex)
     tex = tex.replace("{}^+", "^+")           # the tick: `{}^+t` -> `^+t` (the engine's lexer has no empty braces)
     tex = re.sub(r"(\\(?:big(?:vee|cup|cap|wedge|sqcup|uplus)|sum|prod|iint|int|oint))_\{([A-Za-z][A-Za-z0-9_']*)\s+\\in\s+([^{}]*?)\s*\}",
@@ -364,14 +388,86 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"(\\(?:partial)(?:_[A-Za-z0-9_{}\\]*)?)\s+([A-Za-z][A-Za-z0-9_]*)(?=\s*(?:=|\\wedge|\\implies|\\sim|\\))",
                  r"\1(\2)", tex)             # `\partial_{s_1} G_1` -> `\partial_{s_1}(G_1)`
     tex = rewrite_langle(tex)                 # `\langle a, b \rangle` tuples + `\langle X \rangle_\Delta` closures
-    # The corpus's unique-exists binder is written `\exists!\, t_x \in \tau :`
-    # with a thin space; `SPACE`'s `\,` alternative needs a word boundary after
-    # the comma and MISSES it here (a space follows), so the `\,` must go before
-    # rewrite_typed: its binder guard reads `\exists!` + var + `\in` at the
-    # pre-end, and a `\exists!\,` pre would not match — the `:` would then be
-    # read as a TYPE ANNOTATION and the binder mangled (measured: T_BT_0_2's
-    # `\exists! t_x \in \tau \in (\|x\| = t_x)`).
-    tex = tex.replace(r"\exists!\,", r"\exists! ")
+    # A COMMUTATOR IS A CORPUS OPERATION, NOT AN ARGUMENT LIST: `[S, T] = 0`
+    # (T.BT.3.3), `[T, U] = 0` (M.BT.3.3), `[M, U \otimes U] = 0` (T.BT.3.5) —
+    # the engine reads a LEADING `[` as a bracket expression whose existence the
+    # corpus never declares. A letter-led bracket pair applies the declared
+    # `\comm` glyph; a DIGIT-led bracket (`[0, 1]` — the unit interval in
+    # `p_{\mathcal V}(\rho) \in [0,1]`) is not a commutator and stays.
+    tex = re.sub(r"\[([A-Za-z\\][^\[\]]*),([^\[\]]+)\]", r"\\comm(\1, \2)", tex)
+    # THE UNIQUE-SUP CLAIM: `\exists!\, \sup S \in \mathbb{R}` (T.BT.2.2) means
+    # "the unique s in ℝ equal to sup(S)" — the engine's `\exists!` binds a
+    # single var to a sort, so the claim becomes the var-bound equality.
+    tex = re.sub(r"\\exists!\s+\\sup\s+([A-Za-z][A-Za-z0-9_']*)\s+\\in\s+((?:\\[A-Za-z]+\{[^{}]*\}|[A-Za-z0-9_]+))(?=\s*[)\]])",
+                 lambda m: f"\\exists! s : {m.group(2)}, s = \\sup({m.group(1)})", tex)
+    # THE UNIQUE-EQUAL FORM: `\exists!\, \mu_\star = \mu_{\mathrm H}(\mathrm{SU}(2))`
+    # (T.BT.3.4) writes the defining equality where the engine needs a bound
+    # sort — the corpus's universal carrier 𝔈 stands in, the equality stays.
+    tex = re.sub(r"\\exists!\s+((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z])(?:[_^](?:[^{}\s]|\\[A-Za-z]+|\{[^{}]*\})|[A-Za-z0-9_'])*)\s+=\s+",
+                 r"\\exists! \1 : \\mathfrak{E}, \1 = ", tex)
+    # A SET-EQUAL BINDER: `\forall V_0 = \{a,b,c,d,e,f\} \subseteq \mathbb{V} :
+    #` (T.BT.1.3) binds a name to a set literal — the engine binds `X : sort,`,
+    # so the equality and the subset become the claim (`\forall X : 𝔈, set ⊆ V
+    # \wedge X = set \implies`). Runs on the RAW literal (before the set-wrap).
+    tex = re.sub(r"(\\forall|\\exists!?)\s+([A-Za-z][A-Za-z0-9_']*)\s+=\s+(\\\{[^{}]*\\\})\s+\\subseteq\s+(\S+?)\s*:\s*",
+                 r"\1 \2 : \\mathfrak{E}, \3 \\subseteq \4 \\wedge \2 = \3 \\implies ", tex)
+    # SETS AS ONE CORPUS OBJECT: the engine's `\{ ... \}` is a Set literal whose
+    # Lean render `{a, b}` only types under `Set α` — the corpus's sets sit in
+    # the carrier instead (`V_0 = \{a,..,f\}`, `\mathcal{E}_{st} := \{ X : ... \}`).
+    # A set LITERAL becomes `\mathtt{set}(( e_1, ..., e_n ))` (one vector arg),
+    # a set BUILDER `\{ X : P \}` becomes `\mathtt{set}( X \wedge P )` (the colon
+    # is the builder's separator) — a declared glyph the corpus homes, structure
+    # preserved.
+    def _rewrite_sets(tex):
+        out = []
+        i = 0
+        while True:
+            p = tex.find("\\{", i)
+            if p < 0:
+                out.append(tex[i:])
+                break
+            depth = 1
+            j = p + 2
+            close = None
+            while j < len(tex) and depth:
+                if tex.startswith("\\{", j):
+                    depth += 1
+                    j += 2
+                elif tex.startswith("\\}", j):
+                    close = j
+                    depth -= 1
+                    j += 2
+                elif tex[j] == "{":
+                    depth += 1
+                    j += 1
+                elif tex[j] == "}":
+                    close = j
+                    depth -= 1
+                    j += 1
+                else:
+                    j += 1
+            if depth != 0:
+                out.append(tex[i:])
+                break
+            inner = tex[p + 2:close]
+            col = inner.find(":")
+            out.append(tex[i:p])
+            if col >= 0:
+                out.append("\\mathtt{set}(" + inner[:col].strip()
+                           + " \\wedge " + inner[col + 1:].strip() + ")")
+            else:
+                out.append("\\mathtt{set}((" + inner.strip() + "))")
+            i = j
+        return "".join(out)
+    tex = _rewrite_sets(tex)
+    # A COMMA-ENDED BARE BINDER IS THE CORPUS'S SORT-ELLIPSIS: `\forall G,
+    # \exists! ...` (M.BT.3.2) and `\forall V, \forall T : ...` (M.BT.3.3)
+    # name their variable and move on; the engine needs `\forall X : 𝔈,`. The
+    # lookahead keeps list-enders (`\forall x_1, \dots, x_n, \forall p_1 ...`)
+    # whole: only a FIRST var immediately followed by `, \forall`/`\exists`
+    # (or `!`-exists) is filled.
+    tex = re.sub(r"(\\forall|\\exists!?)\s+([A-Za-z][A-Za-z0-9_']*)\s*,\s*(?=\\forall|\\exists!?)",
+                 r"\1 \2 : \\mathfrak{E}, ", tex)
     tex = rewrite_typed(tex)                  # `\pi : \mathbb{E} \to (V \times V)` -> `\pi \in (\mathbb{E} \to ...)`
     tex = rename_primes(tex)                  # `e'`, `G_1'` — the lexer has no apostrophe prime
     tex = re.sub(r"\^\+([A-Za-z][A-Za-z0-9']*)", r"^+(\1)", tex)   # `^+t` -> `^+(t)` (a bare-arg tick lexes as a mod)
@@ -385,6 +481,48 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"\)\s*(?=[0-9])", lambda m: ") \\cdot ", tex)
     tex = re.sub(r"(?<![A-Za-z_\\])([a-z])(?=\s*\()",
                  lambda m: m.group(1) + " \\cdot ", tex)
+    # ADJACENT LETTERS ARE THE GENERATOR'S IMPLICIT PRODUCT: `\mu_\star(gA)`,
+    # `\vartheta(AB)`, `T(XY)`, `UAU^\dagger` — one letter followed by a capital
+    # is a multiplication (`g \cdot A`), and the engine has no juxtaposition.
+    # Guards: not after `\`, `_`, `^`, a brace or another letter/digit (a
+    # control word `\mathrm{SU}` or a modded `S_\Xi` is one token, not a
+    # product — `{SU}` stayed split until the brace guard). Iterated
+    # to a fixpoint so a CHAIN (`UAU` -> `U \cdot A \cdot U^\dagger`) splits
+    # completely — a single pass leaves `A U` adjacent inside the product.
+    for _ in range(4):
+        nxt = re.sub(r"(?<![\\_^{}A-Za-z0-9])([A-Za-z])([A-Z])",
+                     lambda m: m.group(1) + " \\cdot " + m.group(2), tex)
+        if nxt == tex:
+            break
+        tex = nxt
+    # SPACED PRODUCTS THE GENERATOR WRITES WITH A COMMAND HEAD: `T = \lambda
+    # \mathrm{id}_V` (M.BT.3.3, T.BT.3.5), `U^\dagger \rho U` (T.BT.3.4) and
+    # `\rho_\circ = c I_4` — the fold refuses a DECLARED symbol after a complete
+    # operand (it needs an operator declaration), and a prefix glyph would
+    # swallow the next declared symbol as its operand. The corpus's lambda-
+    # scalar, rho-action and bare-scalar products read as `\cdot`.
+    tex = re.sub(r"\\lambda ((?:\\mathrm\{id\})|I_[0-9]+)", r"\\lambda \\cdot \1", tex)
+    tex = re.sub(r"\\rho (I_[0-9]+|[A-Z][A-Za-z0-9_']*)", r"\\rho \\cdot \1", tex)
+    # THE CONJUGATE PRODUCT: `U^\dagger \rho U` (T.BT.3.4) is three factors;
+    # the dagger symbol is a complete operand, so the rho needs its own
+    # `\cdot` too (`U^\dagger \cdot \rho \cdot U`).
+    tex = re.sub(r"\\dagger \\rho", r"\\dagger \\cdot \\rho", tex)
+    # A MOD ON A PARENTHESIZED GROUP: `(U \otimes V)^\dagger` (T.BT.3.4) — the
+    # engine attaches mods to a single symbol, not to a group; the dagger
+    # becomes a prefix application `\dagger(...)`.
+    tex = re.sub(r"\(([^(){}]+?)\)\^\\dagger", lambda m: f"\\dagger({m.group(1)})", tex)
+    # A FRACTION TIMES A SYMBOL: `\frac{1}{4} I_4` (T.BT.3.4) — the fold reads
+    # a declared symbol after a complete operand as an operator.
+    tex = re.sub(r"(\\frac\{[^{}]*\}\{[^{}]*\}) ([A-Za-z][A-Za-z0-9_']*)", r"\1 \\cdot \2", tex)
+    # THE UNARY MINUS: `\eta^0 = -\eta^i` (T.BT.3.3) — the engine reads `-` as
+    # a binary op or a negative literal; the ring's `0 - x` says the same.
+    tex = re.sub(r"(=|\wedge |\( )\s*-\s*(?=\\[A-Za-z]|[A-Za-z(])", r"\1 0 - ", tex)
+    tex = re.sub(r"(?<![\\_^A-Za-z0-9])([a-z]) (I_[0-9]+)", r"\1 \\cdot \2", tex)
+    # THE SIZE-DELTA GLYPH: `\Delta|\mathfrak{L}|(G_1, G_2)` (T.BT.1.3) applies
+    # the corpus's L-size delta to a graph pair; the collector between the
+    # Delta and its args is not parseable as a head, so the glyph becomes the
+    # modded `\Delta_{\mathfrak{L}}`, one declared symbol.
+    tex = re.sub(r"\\Delta\|\\mathfrak\{L\}\|", lambda m: r"\Delta_{\mathfrak{L}}", tex)
     tex = rewrite_in_binders(tex)
     # A COMMA-CONJUNCTION AT THE BODY LEVEL: `\forall x,y \in \mathfrak{E}_{<\omega}
     # : x,y \subseteq \mathfrak{L} \implies ...` (T_BT_0_2's cardinality bound)
@@ -727,6 +865,27 @@ EXEMPT = {
     "\\:", "\\,", "\\!", "\\;",
 }
 CONNECTIVE = {"\\wedge", "\\vee", "\\implies"}
+# THE CORPUS'S RELATIONS, WRITTEN SPACED: `w \ge 2`, `x \in \Phi_0`,
+# `\tau \hookrightarrow \mathbb{Z}`. The adjacency scan reads the spaces as
+# BARE (`\ge` got no infix role, and a prefix glyph whose own votes won —
+# `\mathbb{Z}`, `S`, `P` — then SWALLOWED the relation as its operand:
+# measured `\mathbb{Z} \ge 1`, `S \ge 1`, `\deg P \ge 1` — "expected an
+# expression"). An explicit `a tok b` line gives the relation its infix role
+# and the parser its operator guard; the `a \le b`-shaped atoms are also what
+# the emitter's `_fn`/base split expects of an arity-2 field.
+RELATIONS = {
+    r"\ge", r"\le", r"\in", r"\notin",
+    r"\subseteq", r"\subset", r"\supseteq", r"\supset",
+    r"\prec", r"\preceq", r"\succ", r"\succeq",
+    r"\sim", r"\simeq", r"\cong", r"\equiv", r"\neq", r"\perp",
+    r"\hookrightarrow", r"\approx", r"\propto",
+    r"\sim_\partial", r"\sim_{\mathbb{Z}}", r"\sim_{\mathbb{Q}}",
+    # the SPACED BINARY OPERATIONS: `U \otimes U` (T.BT.3.4/3.5),
+    # `\vee^2 \oplus \wedge^2` (T.BT.3.3) — a prefix glyph's votes (a
+    # mod-following use) otherwise swallow the op as its operand
+    r"\otimes", r"\oplus", r"\sqcup", r"\uplus", r"\times", r"\odot",
+    r"\ominus", r"\cdot",
+}
 RESERVED = {"end", "where", "class", "extends", "namespace", "section",
             "variable", "variables", "def", "abbrev", "inductive", "structure",
             "theorem", "axiom", "instance", "universe", "import", "by", "match",
@@ -1189,6 +1348,11 @@ def synthesize_atoms(used, homed, texts, skipped, taken):
             # in a tuple) derived a prefix `1 a` and the `1` in `\ge 1` refused
             # to sit in operand position.
             shape = "bare"
+        elif tok in RELATIONS:
+            # the corpus writes its relations SPACED — the adjacency scan votes
+            # them bare, the atom loses its infix role, and a prefix glyph then
+            # swallows the relation (see RELATIONS)
+            shape = "infix"
         else:
             shape = usage_shape(tok, texts)
         if tok in CONNECTIVE:

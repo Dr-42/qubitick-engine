@@ -111,12 +111,17 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
             format!("![{inner}]")
         }
         Expr::Vector(els) => {
+            // A LEAN PARENTHESIZED TUPLE, never `[a, b]`: a `[` right after a
+            // term is Lean's OPTIONAL-ARGUMENT (instance) syntax, so `f [a, b]`
+            // refuses to parse ("unexpected token '['; expected ')', ',' or
+            // ':'") — measured on T.BT.0.2's `(	au, 	au_0, ^+, \le) \cong
+            // (\mathbb{N}, 0, +1, \le)` and T.BT.1.4's pair applications.
             let inner = els
                 .iter()
                 .map(|e| fmt_arg(e, lean_name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("[{inner}]")
+            format!("({inner})")
         }
         Expr::Set(els) => {
             let inner = els
@@ -294,7 +299,7 @@ mod tests {
     #[test]
     fn renders_vector() {
         let e = Expr::Vector(vec![sym(1), sym(2), Expr::Var("x".into())]);
-        assert_eq!(render(&e, &name), "[Delta, Cap, x]");
+        assert_eq!(render(&e, &name), "(Delta, Cap, x)");
     }
     #[test]
     fn renders_set() {
