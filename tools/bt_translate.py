@@ -511,6 +511,13 @@ def normalize(tex: str) -> str:
     # engine attaches mods to a single symbol, not to a group; the dagger
     # becomes a prefix application `\dagger(...)`.
     tex = re.sub(r"\(([^(){}]+?)\)\^\\dagger", lambda m: f"\\dagger({m.group(1)})", tex)
+    # THE CONJUGATE MOD ON A GROUP: `(e^{i\phi})^*` (T.BT.2.3, D.BT.2.4),
+    # `(+1)^*` (D.BT.6.1) — the engine attaches mods to a single symbol, not
+    # to a group; the star becomes the corpus's prefix conjugation `*(...)`
+    # (the `* a` atom). The group may hold a braced mod (`e^{i\phi}`), so the
+    # content scan is brace-balanced.
+    tex = re.sub(r"\(((?:[^(){}]|\{[^{}]*\})+?)\)\^\*",
+                 lambda m: "*(" + m.group(1) + ")", tex)
     # A FRACTION TIMES A SYMBOL: `\frac{1}{4} I_4` (T.BT.3.4) — the fold reads
     # a declared symbol after a complete operand as an operator.
     tex = re.sub(r"(\\frac\{[^{}]*\}\{[^{}]*\}) ([A-Za-z][A-Za-z0-9_']*)", r"\1 \\cdot \2", tex)
@@ -1464,6 +1471,10 @@ def main():
                 conj = split_sema(sema)
                 groups, order = {}, []
                 for c in conj:
+                    if re.search(r"\|[^|{}]*\|\^", c):
+                        skipped.append((bid, f"norm-power: {c[:80]}")); n_skip += 1; continue
+                    if re.search(r"\\mathtt\{set\}\(", c):
+                        skipped.append((bid, f"set-builder: {c[:80]}")); n_skip += 1; continue
                     if re.search(r"\\\{[^:]*:", c):
                         skipped.append((bid, f"set-builder: {c[:80]}")); n_skip += 1; continue
                     if re.search(r"\[X\]", c):

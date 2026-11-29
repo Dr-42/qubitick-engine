@@ -2531,6 +2531,7 @@ impl Options {
             declare_cited: true,
             extra_imports: Vec::new(),
             home_modules: std::collections::HashMap::new(),
+            self_module: None,
             ground_chain: false,
             ground_only: false,
         }
@@ -2574,6 +2575,14 @@ pub struct Options {
     /// single file with no corpus, which is why a glyph with no entry is an error rather
     /// than a silent `axiom`.
     pub home_modules: std::collections::HashMap<i64, String>,
+    /// The Lean module this emission IS (the current file's module name), so the
+    /// import assembly can refuse the meaningless self-import: a glyph homed at
+    /// the current module's own node (an ingest use-claim the corpus never
+    /// declares) would otherwise be imported from this very module, and the
+    /// compile order would have no first module. The emitted reference then
+    /// names the undeclared glyph and Lean reports it, which is the honest
+    /// sentence about a glyph the corpus owes a declaration for.
+    pub self_module: Option<String>,
     /// Declare the theorems this module cites as assumed lemmas.
     ///
     /// True for a per-file module, which cannot see the theorem it cites. False when
@@ -2988,7 +2997,17 @@ let mut binder_prefix = String::new();
         }
         match opts.home_modules.get(home) {
             Some(m) => {
-                if !needed_imports.contains(m) {
+                /* A MODULE NEVER IMPORTS ITSELF. A glyph homed at THIS module's own
+                 * node is a use-claim the ingest left at its first user (the corpus
+                 * declares it nowhere): importing the home names the module it is
+                 * being emitted for, and the compile order then has no first
+                 * module. The claim's own module cannot answer for it either — the
+                 * emitted Lean references the name and Lean reports the unknown
+                 * constant, which is the honest sentence about a glyph the corpus
+                 * owes a declaration for. */
+                if opts.self_module.as_deref() != Some(m.as_str())
+                    && !needed_imports.contains(m)
+                {
                     needed_imports.push(m.clone());
                 }
             }
@@ -3443,6 +3462,7 @@ pub fn emit_ground(
         declare_cited: false,
         extra_imports: Vec::new(),
         home_modules: std::collections::HashMap::new(),
+        self_module: None,
         ground_chain: false,
         ground_only: true,
     };
@@ -3475,6 +3495,7 @@ pub fn emit_ground_chain(
         declare_cited: false,
         extra_imports: Vec::new(),
         home_modules: std::collections::HashMap::new(),
+        self_module: None,
         ground_chain: false,
         ground_only: true,
     };
@@ -3637,6 +3658,7 @@ pub fn emit_lean_text_meshed(
         declare_cited,
         extra_imports,
         home_modules: home_modules.clone(),
+        self_module: None,
         ground_chain,
         ground_only: false,
     };

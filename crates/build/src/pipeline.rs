@@ -478,6 +478,9 @@ pub fn emit_file_cached(
     // A cited theorem is IMPORTED, so the module does not declare an assumed lemma for
     // it: `emit_file_with` appends the cited modules to `extra_imports` below.
     opts.declare_cited = false;
+    // This file's own module name: the import assembly refuses the self-import
+    // (a glyph the ingest's use-claim homed at this very node).
+    opts.self_module = crate::lake::module_name_of(&path.display().to_string());
     emit_file_with(ctx, conn, path, cache, &opts)
 }
 
