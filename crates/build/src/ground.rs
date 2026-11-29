@@ -193,42 +193,45 @@ fn collect_lean(dir: &Path, out: &mut Vec<PathBuf>) {
 /// emitted citation names a field nothing declares.
 
 
-/// Replace every STANDING-ALONE occurrence of `word` in `s` (kept out of larger
-/// identifiers: `tau_0`, `infty_mathfrak_E` survive a `tau` / `mathfrak_E`
-/// pass).
-fn replace_word(s: &str, word: &str, to: &str) -> String {
-    let w = word.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < s.len() {
-        if s.as_bytes()[i..].starts_with(w) {
-            let before = i.checked_sub(1).and_then(|j| s.as_bytes().get(j)).copied();
-            let after = s.as_bytes().get(i + w.len()).copied();
-            let wc = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-            if !before.is_some_and(wc) && !after.is_some_and(wc) {
-                out.push_str(to);
-                i += w.len();
-                continue;
-            }
-        }
-        let ch = s[i..].chars().next().unwrap_or('?');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+/// The id of the carrier glyph — resolved by TEX from the corpus's own symbol
+/// table, never named.
+fn explicit_carrier_id(ctx: &qubitick_ctx::Ctx) -> Option<u32> {
+    ctx.symbols()
+        .find(|r| r.tex == r"\mathfrak{E}")
+        .map(|r| r.id as u32)
 }
 
+/// Mark every BARE-SYM binder type in `e` as a sort — the frame path's
+/// `mark_sort_of` rule. An applied binder type is not one.
+fn mark_binder_sorts(e: &qubitick_model::Expr, sorts: &mut std::collections::HashSet<u32>) {
+    use qubitick_model::Expr as E;
+    match e {
+        E::Apply(_, args) => {
+            for a in args {
+                mark_binder_sorts(a, sorts);
+            }
+        }
+        E::Binder(_, bs, body) => {
+            for b in bs {
+                if let E::Sym(ac) = &b.ty {
+                    sorts.insert(ac.primary);
+                }
+                mark_binder_sorts(&b.ty, sorts);
+            }
+            mark_binder_sorts(body, sorts);
+        }
+        _ => {}
+    }
+}
 
 /// Insert the carrier symbol (`𝔈`) as the FIRST argument of every applied
 /// operator: the class body then types each polymorphic application explicitly
-/// (`𝔏 (tick t)` becomes `𝔏 𝔈 (tick 𝔈 t)`, normalised to `Prop` by the word
-/// pass below).
+/// (`𝔏 (tick t)` becomes `𝔏 𝔈 (tick 𝔈 t)`, normalised to `Prop` by the sorts
+/// set the caller passes to the renderer).
 fn explicit_carrier_args(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> qubitick_model::Expr {
     use qubitick_model::Expr as E;
-    let carrier = ctx
-        .symbols()
-        .find(|r| r.tex == r"\mathfrak{E}")
-        .map(|r| E::Sym(qubitick_model::AtomicComposite::new(r.id as u32)));
+    let carrier = explicit_carrier_id(ctx)
+        .map(|id| E::Sym(qubitick_model::AtomicComposite::new(id)));
     fn go(e: &E, carrier: &Option<E>, out: &mut E) {
         match e {
             E::Apply(h, args) => {
@@ -318,6 +321,24 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
         })
         .collect();
     let fn_names = qubitick_emit::ax_fn_env(&ctx, &axioms);
+    /* WHAT THE CLASS BODY TYPES OVER — READ FROM THE CORPUS, NEVER NAMED.
+     *
+     * Inside the class the corpus's own stub fields shadow the base typedefs
+     * (`mathfrak_E : {α : Sort u} → α` is a FIELD, so a binder `(a : mathfrak_E)`
+     * types `a` with the unresolved polymorphic stub). The body is typed over
+     * `Prop`, so every glyph the axioms BIND OVER (a bare binder type — the
+     * frame path's `mark_sort_of` rule) and the carrier the explicit-argument
+     * pass inserts must render as `Prop`. `render_axiom_field`'s sorts set does
+     * that by ID; there is no glyph list behind it. */
+    let mut sorts: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if let Some(c) = explicit_carrier_id(&ctx) {
+        sorts.insert(c);
+    }
+    for a in &axioms {
+        for s in &a.statements {
+            mark_binder_sorts(s, &mut sorts);
+        }
+    }
     let mut idx = 0usize;
     for a in &axioms {
         let leaves: Vec<qubitick_model::Expr> = a
@@ -348,34 +369,18 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
             /* EVERY POLYMORPHIC APPLICATION IS TYPED EXPLICITLY in the class
                body: `𝔏 (tick t)` renders as `@𝔏 Prop (@tick Prop t)`, because
                nothing there pins the `α` through a compound argument (`CoeFun`).
-               The carrier symbol renders as `Prop` after the word pass below. */
+               The carrier symbol renders as `Prop` through the sorts set below. */
             let alpha_leaf = explicit_carrier_args(&ctx, leaf);
             let ops = applied_op_names(&ctx, &alpha_leaf);
             let mut line = qubitick_emit::render_axiom_field(
                 &ctx,
                 &fn_names,
-                &std::collections::HashSet::new(),
+                &sorts,
                 &alpha_leaf,
                 idx + kept,
             );
-            /* THE CARRIER NAMES ARE THE CLASS FIELDS' OWN: `mathfrak_E : {α : Sort u}
-               → α` is a stub FIELD, and inside the class body that field shadows the
-               base's `def mathfrak_E : Type := Prop` — so a binder written
-               `(a : mathfrak_E)` types `a` with the unresolved polymorphic field.
-               The body is typed over `Prop` (𝔈 ≡ Prop by the typedef), which is the
-               shape the pre-polymorphic grounds carried and Lean accepts. */
-            // The CARRIERS each read as `Prop` in the class body — as binder
-            // types, as explicit `α` arguments, everywhere they stand alone
-            // (word-boundary-guarded so `tau_0` and `infty_mathfrak_E` survive).
-            const CARRIERS: [&str; 6] = [
-                "mathbb_E_omega", "mathfrak_E_omega", "mathbb_E", "mathfrak_E",
-                "mathbb_V", "tau",
-            ];
-            for c in CARRIERS {
-                line = replace_word(&line, c, "Prop");
-            }
-            // The `@`-mark goes on AFTER the carrier pass: the explicit α
-            // argument rendered as `𝔈` until then.
+            // The `@`-mark goes on AFTER the sorts pass: the explicit α
+            // argument rendered as `Prop` until then.
             for n in &ops {
                 line = line.replace(&format!("{n} Prop"), &format!("@{n} Prop"));
             }

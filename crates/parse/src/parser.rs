@@ -1117,7 +1117,19 @@ fn fold_infix(
         let declared = ctx
             .by_id(id as i64)
             .is_some_and(|r| ctx.is_declared(&r.tex));
-        if !declared {
+        // The DECLARATION FORMAT's own operator spellings never juxta: `\iff`
+        // is the format's iff, and a connective being DEFINED is exactly the
+        // case that keeps it out of `is_logic_connective` (tight, inside its
+        // own Sema) — `a \leftrightarrow b` must fold as the binary it is,
+        // not read as `a` applied to `\leftrightarrow b`.
+        let format_op = ctx
+            .by_id(id as i64)
+            .is_some_and(|r| {
+                qubitick_model::format::is_iff(&r.tex)
+                    || qubitick_model::format::is_arrow(&r.tex)
+                    || qubitick_model::format::is_binder(&r.tex)
+            });
+        if !declared && !format_op {
             // A bare UNDECLARED glyph after a complete operand is the corpus's
             // JUXTAPOSITION idiom (`\ln 2`, `2^k`) — the operand's argument,
             // not an operator: applying it keeps the statement structural.

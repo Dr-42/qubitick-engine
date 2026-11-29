@@ -68,7 +68,16 @@ pub fn resolver_with_sorts<'a>(
                 .by_id(id as i64)
                 .map(|r| r.kind == "formation")
                 .unwrap_or(false);
-            if !is_formation {
+            /* A CARRIER THE GROUND NAMES (`Type: E` — a bare lean name) keeps its
+             * name as a binder type: the ground declares `def E : Type := Prop`,
+             * so quantifying over `E` is quantifying over a TYPE. A dotted bound
+             * name (`R.tau`) is a FIELD of the instance — a VALUE of type
+             * `{α : Sort u} → α` — which cannot type a binder, so it collapses
+             * like any other sort. */
+            let is_named_carrier = ctx
+                .by_id(id as i64)
+                .is_some_and(|r| r.kind == "bound" && !r.lean_name.contains('.'));
+            if !is_formation && !is_named_carrier {
                 return "Prop".to_string();
             }
         }
