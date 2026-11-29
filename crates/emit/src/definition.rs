@@ -599,8 +599,8 @@ pub(crate) fn macro_def_text(
     // A `def` whose body applies an uninterpreted symbol has no code to generate;
     // Lean's compiler says so rather than the type checker, which is why only a
     // `lake build` surfaced it.
-    Some(if params.is_empty() {
-        format!("noncomputable def {name} : {rty} := {body}\n")
+    let (p, args) = if params.is_empty() {
+        (String::new(), String::new())
     } else {
         let p = params
             .iter()
@@ -622,8 +622,29 @@ pub(crate) fn macro_def_text(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        format!("noncomputable def {name} {p} : {rty} := {body}\n")
-    })
+        let args = params.iter().map(|v| v.clone()).collect::<Vec<_>>().join(" ");
+        (p, args)
+    };
+    let def_text = format!("noncomputable def {name} {p} : {rty} := {body}\n");
+    // THE `_fn`-SPLIT ALIAS. A statement that APPLIES this glyph (the corpus's
+    // applied-use split, `Apply(wedge, [a, b])`) renders the `{name}_fn`
+    // variant; a USING module splits on its OWN dual-use set, which this module
+    // cannot see, so the declaring module provides the alias unconditionally —
+    // the split is a naming device, and an alias is definitionally equal to the
+    // base. Without it a user module's `wedge_fn …` was an unknown identifier
+    // (measured: T.BT.2.2's statement splits the conjunction).
+    // ... but a glyph the ground already FIELDS (a `Type:`-bound atom that also
+    // carries a Sema, e.g. `\mathbb a`) collides: the module's def and the
+    // projection share `R.{name}`, and the alias body's reference resolves to
+    // the FIELD (measured: D.BT.2.4's `R.mathbb` -> `BT_V.mathbb`). The colliding
+    // glyphs are exactly the NULLARY definienda of a one-argument atom; a
+    // parameterised Sema has an unambiguous def, so only those get the alias.
+    let alias = if params.is_empty() {
+        String::new()
+    } else {
+        format!("noncomputable def {name}_fn {p} : {rty} := {name} {args}\n")
+    };
+    Some(format!("{def_text}{alias}"))
 }
 
 /// The sorts a definition's body imposes on its parameters, and on its result.
@@ -1009,7 +1030,8 @@ mod tests {
         let out = emit_definition(&ctx, &def).unwrap();
         assert_eq!(
             out,
-            "noncomputable def Tau (a : Prop) (b : Prop) : Prop := b\n"
+            "noncomputable def Tau (a : Prop) (b : Prop) : Prop := b\n\
+             noncomputable def Tau_fn (a : Prop) (b : Prop) : Prop := Tau a b\n"
         );
     }
 }
