@@ -48,6 +48,13 @@ unsafe axiom lcErased : Type
 /-- Marker for type dependency that has been erased by the code generator. -/
 unsafe axiom lcAny : Type
 
+-- ─── the pair: corpus tuples (`(a, b, c)`, rendered from Vector) ───
+-- Lean's `(a, b)` notation elaborates to `Prod.mk`; a ground without the
+-- pair cannot read any module that writes one (measured: T.BT.0.2's
+-- `(\tau, \tau_0, ^+, \le) \cong (\mathbb N, 0, +1, \le)`).
+inductive Prod (α : Sort u) (β : Sort v) : Sort (max (u + 1) (v + 1))
+  | mk : α → β → Prod α β
+
 -- ─── root Eq: kernel-recognized equality — the nullity-equality machinery
 --     (∅-anchoring lands as A1 corpus rows; the cite license is Eq.refl) ───
 inductive Eq {α : Sort u} : α → α → Prop
