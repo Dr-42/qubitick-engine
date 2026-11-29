@@ -522,8 +522,12 @@ async fn rows_confirm_what_the_corpus_can_derive_and_show_what_it_cannot() {
     );
 
     /* the same theorem with the FIRST row citing a law that fires elsewhere: A1.4 is
-       `a ∩ 1 = a`, so it rewrites `a` inside `a ∧ a` to `a ∩ 1` and reaches the wrong place */
-    let mutant = good.replace("= \\mathbb{1} \\Delta (a \\Delta a)    [D.X.01]", "= \\mathbb{1} \\Delta (a \\Delta a)    [A1.4]");
+       `a ∩ 1 = a`, so it rewrites `a` inside `a ∧ a` to `a ∩ 1` and reaches the wrong place.
+       The claim must be one the ring cannot close: the ambient pool (the theorem's own
+       `a ∧ a = 1` plus A1.2/A1.3) normalizes both sides of a `= 1 Δ (a Δ a)` mutant to `1`,
+       so that variant CONFIRMS whatever it cites — the honest negative names a target with a
+       `b` that no law reduces. */
+    let mutant = good.replace("= \\mathbb{1} \\Delta (a \\Delta a)    [D.X.01]", "= \\mathbb{1} \\Delta (a \\Delta b)    [A1.4]");
     let (_, body) = answer(
         handlers::post_rows(st, Json(handlers::RowsReq { content: mutant })).await,
     )

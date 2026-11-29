@@ -102,11 +102,6 @@ SIZING = re.compile(r"\\(?:bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr|left|righ
 SPACE = re.compile(r"\\(?:;|,|!|:)\b|\\quad\b|\\qquad\b")
 TEXT = re.compile(r"\\text\{([^{}]*)\}")
 
-IN_BINDER = re.compile(
-    r"(\\forall|\\exists!?)\s+((?:\\[A-Za-z]+|[A-Za-z])(?:[A-Za-z0-9'^_,{}^\\ -]*?))\s+\\in\s+"
-    r"((?:\\[A-Za-z]+|\{[^{}]*\}|[^:\s])+?)\s*:"
-)
-
 def rewrite_langle(tex: str) -> str:
     """The corpus's angle brackets become the engine's: `\langle a, b, c \rangle`
     is a TUPLE, which the engine reads as `(a, b, c)` (the parenthesized vector);
@@ -193,7 +188,7 @@ def rewrite_typed(tex: str) -> str:
             continue
         pre = tex[:m.start()]
         if (pre.rfind("{") > pre.rfind("}")
-                or re.search(r"(?:\\forall|\\exists!?)(?:\s+\S+){0,2}\s*$", pre)):
+                or re.search(r"(?:\\forall|\\exists!?)(?:\s+\S+){0,2}(?:\s+\\in)?\s*$", pre)):
             out.append(tex[i:after])
             i = after
             continue
@@ -253,18 +248,84 @@ def rename_primes(tex: str) -> str:
 def rewrite_in_binders(tex: str) -> str:
     """The corpus types its binders with `\in` (`\forall t,s \in \tau :`),
     the engine's format with `:` (`\forall t,s : \tau,`). Rewrite the binder
-    separator; membership `\in` inside bodies is untouched."""
+    separator; membership `\in` inside bodies is untouched.
+
+    A SCANNER, not a regex: a lazy sort class that may span whitespace
+    (`\forall p,q \in \mathcal{Q}^2 \setminus \Delta_{\mathcal{Q}} :`,
+    T_BT_3_1) previously stopped at `\s`, so spaced sorts never bound, and
+    allowing spaces back made the lazy varlist/sort pair backtrack
+    exponentially on a colon-less tail (measured: A.4's statement hung).
+    Scanning is linear: parse the comma list, require `\in`, then take the
+    sort up to the FIRST `:` at bracket depth 0 — a set-builder or braced
+    sort's own inner `:` sits at depth ≥ 1 and is skipped — or up to a
+    depth-0 `,` that starts a new binder (`\forall x \in \mathfrak{E}_{<\omega},
+    \forall t \in \tau :`, A.4's statement, has no colon after the first sort)."""
+    # a parenthesised var list (`\forall (p,q) \in ...`) is a list, not a tuple
     tex = re.sub(r"(\\forall|\\exists!?)\s+\(([A-Za-z][A-Za-z,]*?)\)\s+\\in\s+",
                  r"\1 \2 \\in ", tex)
-    while True:
-        m = IN_BINDER.search(tex)
+    out = []
+    i = 0
+    n = len(tex)
+    KEY = re.compile(r"\\(?:forall|exists!?)")
+    VAR = re.compile(r"(?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z])(?:[_^](?:[^{}\s]|\\[A-Za-z]+|\{[^{}]*\})|[A-Za-z0-9_'])*")
+    while i < n:
+        m = KEY.search(tex, i)
         if not m:
+            out.append(tex[i:])
             break
-        quant, varlist, sort = m.group(1), m.group(2), m.group(3)
-        tex = tex[: m.start()] + f"{quant} {varlist} : {sort}," + tex[m.end():]
+        out.append(tex[i:m.start()])
+        # the var list: one or more comma-separated vars
+        k = m.end()
+        vs = []
+        while True:
+            while k < n and tex[k] == " ":
+                k += 1
+            vm = VAR.match(tex, k)
+            if not vm:
+                break
+            vs.append(vm.group(0))
+            k = vm.end()
+            cut = tex.find("\\in", k)
+            nxt = re.match(r"\s*,", tex[k:cut][:32])
+            if nxt is None:
+                break
+            k += nxt.end()
+        while k < n and tex[k] == " ":
+            k += 1
+        if not vs or not tex.startswith("\\in", k):
+            out.append(tex[m.start():m.end()])
+            i = m.end()
+            continue
+        k += len("\\in")
+        while k < n and tex[k] == " ":
+            k += 1
+        # the sort: to the first `:` at depth 0 (or a `, \forall`/`, \exists`)
+        depth = 0
+        j = k
+        while j < n:
+            c = tex[j]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(0, depth - 1)
+            elif c == ":" and depth == 0:
+                break
+            elif c == "," and depth == 0:
+                nxt = re.match(r"\s*\\(?:forall|exists!?)\b", tex[j + 1:j + 16])
+                if nxt:
+                    break
+            j += 1
+        if j >= n:
+            out.append(tex[m.start():m.end()])
+            i = m.end()
+            continue
+        sort = tex[k:j]
+        out.append(f"{m.group(0)} {' '.join(vs)} : {sort},")
+        i = j + 1
+    tex = "".join(out)
     # The engine reads a binder's var list SPACE-separated (`\forall a b : S,`);
-    # the corpus commas (`\forall a,b : S,` and `\forall t, s \in \tau :`)
-    # would stop the binder at the first var (measured: T.T.BT.0.2's statement).
+    # a `\forall a,b : S,` (or `\forall t, s \in \tau :` rewritten above) would
+    # stop the binder at the first var (measured: T.T.BT.0.2's statement).
     def _space_vars(m):
         vars_ = re.sub(r"\s*,\s*", " ", m.group(3))
         return f"{m.group(1)} {m.group(2)}{vars_} : "
@@ -303,10 +364,17 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"(\\(?:partial)(?:_[A-Za-z0-9_{}\\]*)?)\s+([A-Za-z][A-Za-z0-9_]*)(?=\s*(?:=|\\wedge|\\implies|\\sim|\\))",
                  r"\1(\2)", tex)             # `\partial_{s_1} G_1` -> `\partial_{s_1}(G_1)`
     tex = rewrite_langle(tex)                 # `\langle a, b \rangle` tuples + `\langle X \rangle_\Delta` closures
+    # The corpus's unique-exists binder is written `\exists!\, t_x \in \tau :`
+    # with a thin space; `SPACE`'s `\,` alternative needs a word boundary after
+    # the comma and MISSES it here (a space follows), so the `\,` must go before
+    # rewrite_typed: its binder guard reads `\exists!` + var + `\in` at the
+    # pre-end, and a `\exists!\,` pre would not match — the `:` would then be
+    # read as a TYPE ANNOTATION and the binder mangled (measured: T_BT_0_2's
+    # `\exists! t_x \in \tau \in (\|x\| = t_x)`).
+    tex = tex.replace(r"\exists!\,", r"\exists! ")
     tex = rewrite_typed(tex)                  # `\pi : \mathbb{E} \to (V \times V)` -> `\pi \in (\mathbb{E} \to ...)`
     tex = rename_primes(tex)                  # `e'`, `G_1'` — the lexer has no apostrophe prime
     tex = re.sub(r"\^\+([A-Za-z][A-Za-z0-9']*)", r"^+(\1)", tex)   # `^+t` -> `^+(t)` (a bare-arg tick lexes as a mod)
-    tex = tex.replace(r"\exists!\,", r"\exists! ")
     tex = re.sub(r"(\\mathrm\{[A-Za-z]+\})\.(?=[A-Za-z0-9])", r"\1_", tex)  # `\mathrm{A}.k` -> `\mathrm{A}_k` (A.6's dropped-dot conjunct)
     tex = tex.replace(r"\vert{}", "|").replace(r"\Vert{}", r"\Vert")
     tex = tex.replace("iy", r"i \cdot y")     # the complex product `iy`
@@ -318,6 +386,29 @@ def normalize(tex: str) -> str:
     tex = re.sub(r"(?<![A-Za-z_\\])([a-z])(?=\s*\()",
                  lambda m: m.group(1) + " \\cdot ", tex)
     tex = rewrite_in_binders(tex)
+    # A COMMA-CONJUNCTION AT THE BODY LEVEL: `\forall x,y \in \mathfrak{E}_{<\omega}
+    # : x,y \subseteq \mathfrak{L} \implies ...` (T_BT_0_2's cardinality bound)
+    # writes `x,y \subseteq L` for `x \subseteq L \wedge y \subseteq L`. The
+    # engine's grammar has no comma inside a term — a comma joins BINDER vars,
+    # which the binder rewrite just above has already spaced into `\forall x y
+    # : S,` — so a comma that survives between two operands is the corpus's own
+    # conjunction. Two guards keep the lists that are NOT conjunctions whole:
+    # the match is skipped while the prefix still has an open `{` (a bigop
+    # range `\sum_{x,y \in \Phi_0}`, a set character `\{\pi : \forall j, e_j
+    # \prec r_j\}`), and the operand must be one simple token (`\dots`, `\{`
+    # and `[`-forms don't match, so tuple lists stay put).
+    def _comma_conj(m):
+        pre = tex[:m.start()]
+        if pre.count("{") != pre.count("}"):
+            return m.group(0)
+        return (f"({m.group(1)} {m.group(3)} {m.group(4)})"
+                f" \\wedge ({m.group(2)} {m.group(3)} {m.group(4)})")
+    tex = re.sub(
+        r"([A-Za-z][A-Za-z0-9_']*)\s*,\s*([A-Za-z][A-Za-z0-9_']*)\s+"
+        r"(\\subseteq|\\subset|\\in|\\le|\\ge|\\prec)\s+"
+        r"(?!(?:\\dots|\\ldots|\\cdots)\b)"
+        r"(\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z][A-Za-z0-9_']*)",
+        _comma_conj, tex)
     # A RELATION CHAIN `a \ge b > c` is two claims (a \u2265 b AND b > c), and the
     # engine's grammar has no chain notation \u2014 a relation after a complete
     # operand reads as a fresh term start. The corpus writes chains as the
@@ -879,6 +970,14 @@ def usage_shape(tok: str, texts) -> str:
     `\| x \|` -> collector; otherwise bare."""
     if tok == r"\|":
         return r"\| x \|"
+    # A `\command` that follows the token is an OPERAND only when the command is
+    # not itself an operator or a structural delimiter. Without this, `\pm I_2\}`
+    # (the `\}` that closes a set) voted `I_2` a PREFIX glyph — one spurious vote
+    # outvoting 152 bare uses, and `\sigma_0 = I_2` then read the identity as a
+    # unary function (`R.I_2 ...`), which Lean refused.
+    if not hasattr(usage_shape, "_opcmds"):
+        usage_shape._opcmds = operator_commands(texts)
+    opcmds = usage_shape._opcmds
     infix = 0; prefix = 0; bare = 0
     for t in texts:
         start = 0
@@ -890,6 +989,15 @@ def usage_shape(tok: str, texts) -> str:
             after = t[p + len(tok)] if p + len(tok) < len(t) else ""
             expr_b = bool(re.search(r"[\w}\])]", before))
             expr_a = bool(re.search(r"[\w\{(\\]", after)) or after == "("
+            if after == "\\":
+                cm = re.match(r"\\([A-Za-z]+|[^A-Za-z])", t[p + len(tok):])
+                if cm:
+                    cmd = cm.group(1)
+                    # a non-letter command (`\}`, `\,`) is never an operand start;
+                    # a letter command that is itself an operator/delimiter is not
+                    # the START of the token's operand either.
+                    if not cmd[0].isalpha() or cmd in opcmds:
+                        expr_a = False
             # `-` between two SPACED sides is the corpus's BINARY subtraction
             # (`(b - a) + p \cdot (c - b)`), not the unary `-1`/`x^{-1}` the
             # adjacency test sees; a spaced use is counted by skipping ONE space.
@@ -918,6 +1026,35 @@ def usage_shape(tok: str, texts) -> str:
     if prefix > 0:
         return "prefix"
     return "bare"
+
+
+def operator_commands(texts) -> set:
+    """The commands the corpus writes BETWEEN expressions: its infix operators
+    and structural delimiters. A token followed by one of these is NOT applied
+    to an operand — `I_2 \otimes I_2` is `I_2` then the ring of `\otimes`, and
+    `\{\pm I_2\}` closes a set after `I_2`. A space is skipped when reading a
+    command's neighbours, exactly as the `-` case does for subtraction."""
+    ops = set()
+    for t in texts:
+        for m in re.finditer(r"\\([A-Za-z]+)", t):
+            cm = m.group(1)
+            def side(ch):
+                return bool(re.search(r"[\w}\])]", ch))
+            j = m.start() - 1
+            while j >= 0 and t[j] == " ":
+                j -= 1
+            before = t[j] if j >= 0 else ""
+            k = m.end()
+            while k < len(t) and t[k] == " ":
+                k += 1
+            after = t[k] if k < len(t) else ""
+            if side(before) and (side(after) or after == "("):
+                ops.add(cm)
+    # structural delimiters that never sit between two expressions
+    ops.update(["left", "right", "bigl", "bigr", "Bigl", "Bigr", "big", "Big",
+                "biggl", "biggr", "Biggl", "Biggr", "bigcap", "bigcup",
+                "bigvee", "bigwedge", "prod", "sum", "iint", "int", "oint"])
+    return ops
 
 
 def coverage_tokens(tex: str) -> list:
@@ -1304,18 +1441,28 @@ def main():
     with (gp / "HL.lean").open("w") as f:
         f.write(contract.read_text())
         f.write("\n\n-- ── the corpus's own vocabulary (this project's, not the engine's) ──\n")
-        f.write("universe u\n\n")
-        # the ring cell: the irreducible primitives ONLY.
+        # THE CARRIER IS A FIXED UNIVERSE, NOT A VARIABLE PER CLASS.
+        #
+        # `{α : Sort u}` with a file-level `universe u` made Lean 4 generalize a
+        # NEW universe parameter per class, and the 11-deep extends chain
+        # (`ISA → BT → BT_V → BT_V_V → BT_V_V_V → Realm → ... → Realisation`)
+        # accumulated them: `Realisation : Type (max (max 2 u_1) u_2)` pinned
+        # `R.plus`'s carrier at `Sort 2`, so a module body `R.plus t u` with
+        # `t u : Prop` refused (`Application type mismatch`; D_BT_0_5_3/
+        # 0_8/2_2/3_2 and several theorems). A FIXED `Sort 1` keeps one carrier
+        # the chain cannot lift: `Prop : Sort 1` (i.e. `Prop : Type`), and every
+        # field use — module defs and the filled ax rows (`@Delta Prop a b`) —
+        # checks against it.
         f.write("class ISA where\n")
         for tok in sorted(PRIMITIVES):
             if tok in fields:
                 field, ar = fields[tok]
                 args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
-                f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+                f.write(f"  {field} : {{α : Sort 1}} → {args}\n")
             if ar >= 1:
                 # the emitter's dual-use split renders APPLIED uses as
                 # `<field>_fn` (crates/emit/src/module.rs) — the name must exist
-                f.write(f"  {field}_fn : {{α : Sort u}} → {args}\n")
+                f.write(f"  {field}_fn : {{α : Sort 1}} → {args}\n")
         f.write("\n")
         # the STUB class: the corpus-specific objects whose defining forms
         # (set-builders, environments) the engine's surface cannot hold yet.
@@ -1333,12 +1480,12 @@ def main():
             f.write(f"class {name} extends {prev} where\n")
             for tok, (field, ar) in chunk:
                 args = (" → ".join(["α"] * ar) + " → α") if ar else "α"
-                f.write(f"  {field} : {{α : Sort u}} → {args}\n")
+                f.write(f"  {field} : {{α : Sort 1}} → {args}\n")
                 if ar >= 1:
                     # the emitter's dual-use split renders APPLIED uses as
                     # `<field>_fn` — the name must exist (measured: `R.mathfrak_L_fn`
                     # named by `\mathfrak{L}(t)` with no stub-side declaration)
-                    f.write(f"  {field}_fn : {{α : Sort u}} → {args}\n")
+                    f.write(f"  {field}_fn : {{α : Sort 1}} → {args}\n")
             f.write("\n")
             prev = name
         # the A-block chain the emitter's section variables name.
