@@ -529,7 +529,14 @@ fn parse_binder(
                 let declared = ctx
                     .by_id(*id as i64)
                     .is_some_and(|r| ctx.is_declared(&r.tex));
-                if !vars.is_empty() && declared {
+                // A declared glyph after the first name starts the SORT COLUMN
+                // (`\forall N \ge 6`, `\forall x \in Y`) — EXCEPT when it is the
+                // LAST name of a `:`-binder list (`\forall \mu \nu :
+                // \{\ldots\}`), where it is another bound variable and a colon
+                // follows it (T.BT.3.3's index pair over {0,1,2,3}).
+                if !vars.is_empty() && declared
+                    && !matches!(tokens.get(pos + 1), Some(Token::Colon(_)))
+                {
                     break;
                 }
                 let tex = ctx
@@ -1183,6 +1190,30 @@ fn fold_infix(
             // prefix operand (`\neg` after a complete operand) still breaks.
             if matches!(tokens.get(pos + 1), Some(Token::LParen(_))) {
                 let (arg, next) = parse_atom(tokens, pos, ctx)?;
+                // The juxta is only legitimate onto a SYMBOL-headed operand.
+                // `d \mu_\star(U)` — the differential of a measure, written
+                // bare — juxtaposes a METAVARIABLE (`d`) onto a function and
+                // would fold to a dummy `Apply(0, [\mu_\star(U)])` whose
+                // head-id 0 no `symbols` row answers (ingest's FK refuses it;
+                // `lhs_head`'s `_` arm exists only for that never-written
+                // shape). The corpus owes `d` a declaration, same doctrine as
+                // the undeclared-operator refusal above: the statement stays
+                // a raw-text `Var` until it declares the glyph it means.
+                if !matches!(lhs, StructExpr::Sym(_) | StructExpr::Application(..)) {
+                    let what = match &lhs {
+                        StructExpr::Var(v) => format!("`{v}`"),
+                        other => format!("{other:?}"),
+                    };
+                    return Err(synth_diag(
+                        pos,
+                        &format!(
+                            "{what} is used as a function head, but it is not a declared \
+                             glyph (a metavariable cannot head an application); declare the \
+                             glyph it stands for, or write the operator explicitly (e.g. \
+                             `\\cdot`)"
+                        ),
+                    ));
+                }
                 lhs = juxta_apply(lhs, arg);
                 pos = next;
                 continue;
@@ -1404,6 +1435,40 @@ mod tests {
             qubitick_model::Expr::Set(els) => assert_eq!(els.len(), 3, "three elements"),
             other => panic!("expected Set, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn metavar_juxtaposed_onto_function_is_refused() {
+        // `d \mu_\star(U)` — the differential of a measure written bare — would
+        // fold the METAVARIABLE `d` onto `\mu_\star(U)` as a dummy
+        // `Apply(0, [..])` head (id 0 answers no symbols row; ingest's FK
+        // refuses it). A var cannot head an application: the corpus owes `d`
+        // a declaration, and the parse must say so instead of fabricating it.
+        let row = |id: i64, tex: &str, role: Option<&str>| SymbolRow { facets: 0,
+            id, scope: "Era0/Strata0".into(), tex: tex.into(), display: tex.into(),
+            lean_name: tex.trim_start_matches('\\').chars().map(|c| if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>().trim_matches('_').to_string(),
+            trigger: None, kind: "notation".into(), role: role.map(|s| s.to_string()),
+            precedence: None, home_node: 1,
+            elab: None,
+            binder_kind: None,
+        };
+        // `\mu_\star` is a prefix glyph (`\mu_\star a`); `U` a declared symbol;
+        // `d` stays an undeclared single letter → a metavariable.
+        let c = Ctx::from_rows("Era0/Strata0", vec![
+            row(1, "\\mu_\\star", Some("prefix")),
+            row(2, "U", None),
+        ]);
+        let toks = crate::lexer::lex("d \\mu_\\star(U)", &c).unwrap();
+        let err = parse_struct(&toks, &c).unwrap_err();
+        assert!(
+            err.message.contains("function head"),
+            "the refusal names the misuse: {err:?}"
+        );
+        // The SAME shape with a symbol-headed lhs is the corpus's own idiom
+        // (`\ln \Omega_N(\beta)`) and still parses.
+        let toks = crate::lexer::lex("U \\mu_\\star(U)", &c).unwrap();
+        let (se, _) = parse_struct(&toks, &c).unwrap();
+        assert!(matches!(se, StructExpr::Application(_, _)));
     }
 
     #[test]
