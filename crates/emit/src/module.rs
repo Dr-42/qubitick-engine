@@ -3794,6 +3794,48 @@ pub fn ax_fn_env(
     fn_names
 }
 
+fn applied_op_lean_names(
+    ctx: &Ctx,
+    fn_names: &std::collections::HashMap<u32, String>,
+    sorts: &HashSet<u32>,
+    e: &qubitick_model::Expr,
+) -> Vec<String> {
+    use qubitick_model::Expr as E;
+    fn go(
+        e: &E,
+        ctx: &Ctx,
+        fn_names: &std::collections::HashMap<u32, String>,
+        sorts: &HashSet<u32>,
+        out: &mut Vec<String>,
+    ) {
+        match e {
+            E::Apply(h, args) => {
+                if !args.is_empty() && h.primary != qubitick_model::EQ_SYM {
+                    let base = crate::resolver_with_sorts(ctx, fn_names, sorts)(h.primary);
+                    let name = base.strip_prefix("R.").unwrap_or(&base).to_string();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                for a in args {
+                    go(a, ctx, fn_names, sorts, out);
+                }
+            }
+            E::Binder(_, bs, b) => {
+                for bd in bs {
+                    go(&bd.ty, ctx, fn_names, sorts, out);
+                }
+                go(b, ctx, fn_names, sorts, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    go(e, ctx, fn_names, sorts, &mut out);
+    out.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    out
+}
+
 pub fn render_axiom_field(
     ctx: &Ctx,
     fn_names: &std::collections::HashMap<u32, String>,
@@ -3816,7 +3858,11 @@ pub fn render_axiom_field(
         let name = base(id);
         name.strip_prefix("R.").map(str::to_string).unwrap_or(name)
     };
-    let lean = qubitick_lean::render(&reduced, &bare);
+    let mut lean = qubitick_lean::render(&reduced, &bare);
+    for n in applied_op_lean_names(ctx, fn_names, sorts, &reduced) {
+        lean = lean.replace(&format!("{n} Prop"), &format!("@{n} Prop"));
+    }
+    lean = lean.replace("@@", "@");
     format!("  ax_{offset_k} : {lean}")
 }
 

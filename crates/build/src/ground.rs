@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 
 /// Version of the axiom-class filler: a filler change must invalidate a cached
 /// ground (whose stamped inputs did not change), or the old empty shells survive.
-const FILL_VERSION: u32 = 1;
+const FILL_VERSION: u32 = 2;
 
 /// `Qubitick/HL.lean` as shipped — THE ground, compiled into the engine. One file carries the whole
 /// contract (crates/build/src/prelude_contract.rs::REQUIRED); a project's own ground replaces exactly
@@ -261,44 +261,6 @@ fn explicit_carrier_args(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> q
     out
 }
 
-/// The lean names of every applied operator in `e` — the names that received
-/// the explicit carrier argument and therefore need the `@` mark.
-fn applied_op_names(ctx: &qubitick_ctx::Ctx, e: &qubitick_model::Expr) -> Vec<String> {
-    use qubitick_model::Expr as E;
-    fn go(e: &E, ctx: &qubitick_ctx::Ctx, out: &mut Vec<String>) {
-        match e {
-            E::Apply(h, args) => {
-                if !args.is_empty() && h.primary != qubitick_model::EQ_SYM {
-                    let base = if h.primary >= 1_000_000_000 {
-                        qubitick_emit::lean_name_of(ctx, h.primary - 1_000_000_000)
-                    } else {
-                        qubitick_emit::lean_name_of(ctx, h.primary)
-                    };
-                    let name = base.strip_prefix("R.").unwrap_or(&base).to_string();
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                }
-                for a in args {
-                    go(a, ctx, out);
-                }
-            }
-            E::Binder(_, bs, b) => {
-                for bd in bs {
-                    go(&bd.ty, ctx, out);
-                }
-                go(b, ctx, out);
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    go(e, ctx, &mut out);
-    // longest first: `mathfrak_L` before `L`-prefix collisions
-    out.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    out
-}
-
 pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
     let hl = src.join("Qubitick").join("HL.lean");
     if !hl.is_file() {
@@ -320,7 +282,14 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
             _ => None,
         })
         .collect();
-    let fn_names = qubitick_emit::ax_fn_env(&ctx, &axioms);
+    let mut fn_names = qubitick_emit::ax_fn_env(&ctx, &axioms);
+    let dual = {
+        let nodes: Vec<qubitick_model::Node> = axioms
+            .iter()
+            .map(|a| qubitick_model::Node::Axiom((*a).clone()))
+            .collect();
+        qubitick_emit::module::dual_use_symbols(&nodes)
+    };
     /* WHAT THE CLASS BODY TYPES OVER — READ FROM THE CORPUS, NEVER NAMED.
      *
      * Inside the class the corpus's own stub fields shadow the base typedefs
@@ -369,22 +338,20 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
             /* EVERY POLYMORPHIC APPLICATION IS TYPED EXPLICITLY in the class
                body: `𝔏 (tick t)` renders as `@𝔏 Prop (@tick Prop t)`, because
                nothing there pins the `α` through a compound argument (`CoeFun`).
-               The carrier symbol renders as `Prop` through the sorts set below. */
-            let alpha_leaf = explicit_carrier_args(&ctx, leaf);
-            let ops = applied_op_names(&ctx, &alpha_leaf);
-            let mut line = qubitick_emit::render_axiom_field(
+               The carrier symbol renders as `Prop` through the sorts set below.
+               Dual-use glyphs must be split the same way the emitter splits them:
+               an APPLIED use of a dual glyph becomes the `_fn` variant so the
+               class field type matches the prelude's arity override. */
+            let mut leaf = leaf.clone();
+            qubitick_emit::module::split_expr(&mut leaf, &dual, &ctx, &mut fn_names);
+            let alpha_leaf = explicit_carrier_args(&ctx, &leaf);
+            let line = qubitick_emit::render_axiom_field(
                 &ctx,
                 &fn_names,
                 &sorts,
                 &alpha_leaf,
                 idx + kept,
             );
-            // The `@`-mark goes on AFTER the sorts pass: the explicit α
-            // argument rendered as `Prop` until then.
-            for n in &ops {
-                line = line.replace(&format!("{n} Prop"), &format!("@{n} Prop"));
-            }
-            line = line.replace("@@", "@"); // never double-mark
             if line.contains(['{', '}']) {
                 continue; // defenceless against set syntax should never render one
             }
