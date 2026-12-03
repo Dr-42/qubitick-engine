@@ -30,6 +30,26 @@ pub fn render_pinned(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>)
     render_node(e, lean_name, pin)
 }
 
+/// Render a BINDER TYPE.
+///
+/// Every field of the ground is polymorphic (`{α : Sort 1} → α → α`), so an
+/// applied field in binder position (`\forall X : \mathrm{End}(H)`) denotes a
+/// value of a `Sort 1` carrier rather than a type, and Lean rejects the binder
+/// (`has sort Prop but is expected to have type Prop of sort Type`). The corpus
+/// is written against ONE carrier — the same reading `resolver_with_sorts`
+/// gives a sort glyph — so a binder type renders as `Prop` unless it is a real
+/// inductive the ground names (a formation), which must keep its own name for a
+/// recursor over it to reduce.
+fn binder_type(ty: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
+    match ty {
+        // A formation the ground declares IS the carrier; keep it.
+        Expr::Sym(ac) => render_atomic(ac, lean_name, &|_| None),
+        // An application of a ground field denotes a VALUE, not a type.
+        Expr::Apply(_, _) => "Prop".to_string(),
+        _ => render_node(ty, lean_name, &|_| None),
+    }
+}
+
 /// A bound variable's Lean spelling. A corpus binder can name its OWN glyphs
 /// (`\forall \rho : \mathcal D_1(...)`, `\exists! \sup S \in \mathbb R`); the
 /// tex is not a Lean identifier (`\`, `{`, `}` are invalid tokens there), so
@@ -141,7 +161,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
                 for b in binders {
                     for v in &b.vars {
                         // A binder TYPE is a type, never a pinned value.
-                        let ty = render_node(&b.ty, lean_name, &|_| None);
+                        let ty = binder_type(&b.ty, lean_name);
                         out.push_str(&format!(" (fun {} : {ty} => ", lean_var(v)));
                     }
                 }
@@ -153,7 +173,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
                 let mut acc = String::new();
                 for b in binders {
                     // A binder TYPE is a type, never a pinned value.
-                    let ty = render_node(&b.ty, lean_name, &|_| None);
+                    let ty = binder_type(&b.ty, lean_name);
                     for v in &b.vars {
                         acc.push_str(&binder_prefix(*kind, &lean_var(v), &ty));
                     }
@@ -192,7 +212,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
             // A LEAN PARENTHESIZED TUPLE, never `[a, b]`: a `[` right after a
             // term is Lean's OPTIONAL-ARGUMENT (instance) syntax, so `f [a, b]`
             // refuses to parse ("unexpected token '['; expected ')', ',' or
-            // ':'") — measured on T.BT.0.2's `(	au, 	au_0, ^+, \le) \cong
+            // ':'") — measured on T.BT.0.2's `(\tau, \tau_0, ^+, \le) \cong
             // (\mathbb{N}, 0, +1, \le)` and T.BT.1.4's pair applications.
             let inner = els
                 .iter()
@@ -201,6 +221,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
                 .join(", ");
             format!("({inner})")
         }
+
         Expr::Set(els) => {
             let inner = els
                 .iter()
