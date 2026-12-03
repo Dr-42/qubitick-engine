@@ -2891,11 +2891,13 @@ fn emit_lean_text_impl(
             }
         }
 let mut binder_prefix = String::new();
+        // Read once, outside the free-var branch: the carrier pin below needs the
+        // same sort set for a statement with no free variables at all.
+        let sort_env = SortEnv::of(ctx, nodes);
         if !free_vars.is_empty() {
             // The sort of a free variable is the declared sort whose constructor
             // takes it, and the `Prop` carrier otherwise. The frame types the same
             // glyphs the same way, so the assumed lemma agrees with it.
-            let sort_env = SortEnv::of(ctx, nodes);
             let sort_of = |v: &str| -> String {
                 use qubitick_model::Expr as E;
                 fn walk(e: &E, v: &str) -> Option<u32> {
@@ -2933,7 +2935,47 @@ let mut binder_prefix = String::new();
                 binder_prefix.push_str(&format!("∀ ({v} : {sort}), "));
             }
         }
-        let lean_stmt = qubitick_lean::render(&s, &crate::resolver(ctx, &fn_names));
+        /* PIN THE CARRIER ON A BARE GLYPH.
+         *
+         * Every field of the ground is declared polymorphic
+         * (`{α : Sort 1} → α → α`), so a glyph used as a COMPLETE TERM with nothing
+         * beside it to fix the carrier leaves `α` unsolved and Lean refuses the
+         * statement ("don't know how to synthesize implicit argument `α`"). The
+         * ground's own axiom bodies do not have this problem because they ascribe
+         * the carrier explicitly (`@cap_fn Prop a b`); a theorem statement is the
+         * same kind of term and needs the same ascription.
+         *
+         * The pin applies to a glyph that (a) is not a declared SORT — a sort in a
+         * term is already answered by the sort resolver, and a sort in a binder TYPE
+         * must stay a type — and (b) names a ground field. The ascription is the
+         * carrier the sort resolver would give any other term, which is `Prop`.
+         *
+         * Applied heads are deliberately excluded by `render_atomic` itself: it
+         * consults the pin only for a glyph with no modifiers AND the renderer never
+         * pins an `Apply` head, so `R.div a b` keeps its constant head. */
+        let sorts: &HashSet<u32> = &sort_env.sorts;
+        // The carrier pin needs the field's OWN name, so it is built from the plain
+        // resolver: `resolver_with_sorts` answers a dotted sort glyph with `Prop`,
+        // which would make the ascription `(Prop : Prop)`.
+        let field_name = crate::resolver(ctx, &fn_names);
+        let pin_resolver = crate::resolver_with_sorts(ctx, &fn_names, sorts);
+        let pin = |id: u32| -> Option<String> {
+            // A declared sort is answered by the resolver already; a binder type
+            // must stay a type. Never ascribe either.
+            if sorts.contains(&id) {
+                return None;
+            }
+            let name = field_name(id);
+            // Only a ground FIELD needs the ascription: it is the polymorphic
+            // scheme whose carrier is unsolved. A corpus-given definition has a
+            // concrete signature and is left alone.
+            if name.starts_with("R.") {
+                Some(format!("({name} : Prop)"))
+            } else {
+                None
+            }
+        };
+        let lean_stmt = qubitick_lean::render_pinned(&s, &pin_resolver, &pin);
         let lemma = lemma_name(name);
         thm_decls.push_str(&format!(
             "axiom {lemma} : {binder_prefix}{lean_stmt}\n"
@@ -3150,6 +3192,7 @@ let mut binder_prefix = String::new();
                     } else {
                         opts.ground_chain
                     },
+                    &frame_arity,
                     &ctor_fields,
                 )?;
                 // Re-register this theorem's rule with the statement it was EMITTED
@@ -3794,7 +3837,7 @@ pub fn ax_fn_env(
     fn_names
 }
 
-fn applied_op_lean_names(
+pub(crate) fn applied_op_lean_names(
     ctx: &Ctx,
     fn_names: &std::collections::HashMap<u32, String>,
     sorts: &HashSet<u32>,

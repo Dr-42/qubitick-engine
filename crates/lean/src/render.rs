@@ -3,7 +3,31 @@ use qubitick_model::{AtomicComposite, BinderKind, Expr, Mods, EQ_SYM};
 ///
 /// `lean_name` maps a `SymbolId` to its declaration's Lean name (e.g. `Delta`).
 pub fn render(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
-    render_node(e, lean_name)
+    render_node(e, lean_name, &|_| None)
+}
+
+/// A glyph that appears as a COMPLETE BARE TERM may name the ascription that
+/// pins its carrier; `None` renders the glyph bare, as `render` always did.
+pub type Pin<'a> = &'a dyn Fn(u32) -> Option<String>;
+
+/// Render with a pin.
+///
+/// Why it exists: every field of the ground is declared polymorphic
+/// (`{α : Sort 1} → α → α`), so a BARE occurrence has nothing to solve `α` from
+/// and Lean answers "don't know how to synthesize implicit argument `α`".
+/// Ascribing the carrier at the occurrence fixes it, and the ascription is
+/// ARITY-FREE: `(f : Prop)` forces `α := Prop` whatever the field's arity,
+/// because the ascription is checked against the INSTANTIATED type rather than
+/// against the uninstantiated scheme.
+///
+/// The pin is consulted for an `Expr::Sym` with no modifiers ONLY. That excludes
+/// the two positions where a glyph is not a value: an application HEAD
+/// (`R.div a b`; ascribing the head would put a function where Lean wants a
+/// constant) and a BINDER TYPE (`∀ (x : R.tau)`; there the glyph IS the carrier,
+/// which the sort resolver already answers, and an ascription would put a term
+/// where a type belongs).
+pub fn render_pinned(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> String {
+    render_node(e, lean_name, pin)
 }
 
 /// A bound variable's Lean spelling. A corpus binder can name its OWN glyphs
@@ -19,31 +43,78 @@ pub fn lean_var(v: &str) -> String {
         .collect()
 }
 
-fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
+fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> String {
     match e {
-        Expr::Sym(ac) => render_atomic(ac, lean_name),
+        Expr::Sym(ac) => render_atomic(ac, lean_name, pin),
         Expr::Var(v) => lean_var(v),
         Expr::Apply(head, args) => {
             if head.primary == EQ_SYM {
                 // Equality is the target logic's built-in `=`/Eq, not a corpus
                 // symbol. Render it as a left-assoc infix operator.
                 return match args.as_slice() {
-                    [l, r] => format!("Eq {} {}", fmt_arg(l, lean_name), fmt_arg(r, lean_name)),
+                    [l, r] => format!(
+                        "Eq {} {}",
+                        fmt_arg(l, lean_name, pin),
+                        fmt_arg(r, lean_name, pin)
+                    ),
                     _ => "_".to_string(),
                 };
             }
-            let head = render_atomic(head, lean_name);
+            // A ZERO-ARGUMENT APPLY IS A BARE GLYPH, so it pins like a Sym.
             if args.is_empty() {
-                head
-            } else if is_arrow_name(&head) && args.len() == 2 {
+                return render_atomic(head, lean_name, pin);
+            }
+            /* THE HEAD OF A REAL APPLICATION PINS TOO, and that is the whole point
+             * of the pin reaching the head. Every field of the ground takes its
+             * carrier IMPLICITLY, so the carrier has to be written positionally in
+             * front of the value arguments — `@R.tick Prop t`, not `R.tick t`. A pin
+             * that only reached bare terms left every APPLIED field with an unsolved
+             * carrier, which is the majority of the corpus's uses.
+             *
+             * The pin text is the whole prefix (`@R.tick Prop`), so it is used as the
+             * head verbatim and the value arguments follow it.
+             */
+            /* A HEAD IS NOT PINNED WHEN AN ARGUMENT IS A TUPLE.
+             *
+             * A ground field takes its carrier implicitly (`{α : Sort 1} → …`), so
+             * an applied field normally needs the carrier written positionally:
+             * `@R.tick Prop t`. But the corpus also groups related data and passes
+             * the group as ONE argument — `\mathcal{F}((G_1, s_1))`,
+             * `(G_2, s_2) \circ (G_1, s_1)`, `\mathtt{set}((0,1,2,3))`. That
+             * group is a `Prod Prop Prop`, which lives at `Sort 1`, NOT at `Prop`,
+             * so a carrier pinned to `Prop` is the wrong carrier and Lean rejects
+             * the argument:
+             *
+             *   Prod.mk BT.G_2 s_2 has type Prod Prop Prop
+             *   but is expected to have type Prop
+             *
+             * With a tuple argument the carrier is fully determined by that
+             * argument, so nothing is left unsolved by leaving the head bare, and
+             * Lean solves it. The skip is keyed on the ARGUMENT SHAPE, not on a
+             * list of field names: a name list would have to be re-measured every
+             * time the corpus grouped one more thing. */
+            let tuple_arg = args.iter().any(|a| contains_vector(a));
+            let head = match pin(head.primary) {
+                Some(prefixed)
+                    if !tuple_arg
+                        && head.mods.l_sup.is_none()
+                        && head.mods.r_sup.is_none()
+                        && head.mods.l_sub.is_none()
+                        && head.mods.r_sub.is_none() =>
+                {
+                    prefixed
+                }
+                _ => render_atomic(head, lean_name, &|_| None),
+            };
+            if is_arrow_name(&head) && args.len() == 2 {
                 // Type arrow: render as Lean infix `->`, group composites.
-                let dom = fmt_arg(&args[0], lean_name);
-                let cod = fmt_arg(&args[1], lean_name);
+                let dom = fmt_arg(&args[0], lean_name, pin);
+                let cod = fmt_arg(&args[1], lean_name, pin);
                 format!("{dom} -> {cod}")
             } else {
                 let args = args
                     .iter()
-                    .map(|a| fmt_arg(a, lean_name))
+                    .map(|a| fmt_arg(a, lean_name, pin))
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!("{head} {args}")
@@ -53,7 +124,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
             let name = lean_name(*id);
             let args = args
                 .iter()
-                .map(|a| fmt_arg(a, lean_name))
+                .map(|a| fmt_arg(a, lean_name, pin))
                 .collect::<Vec<_>>()
                 .join(", ");
             if name.is_empty() {
@@ -69,35 +140,37 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
                 let mut out = "Exists".to_string();
                 for b in binders {
                     for v in &b.vars {
-                        let ty = render(&b.ty, lean_name);
+                        // A binder TYPE is a type, never a pinned value.
+                        let ty = render_node(&b.ty, lean_name, &|_| None);
                         out.push_str(&format!(" (fun {} : {ty} => ", lean_var(v)));
                     }
                 }
-                out.push_str(&render(body, lean_name));
+                out.push_str(&render_node(body, lean_name, pin));
                 out.push_str(&")".repeat(binders.iter().map(|b| b.vars.len()).sum()));
                 out
             }
             _ => {
                 let mut acc = String::new();
                 for b in binders {
-                    let ty = render(&b.ty, lean_name);
+                    // A binder TYPE is a type, never a pinned value.
+                    let ty = render_node(&b.ty, lean_name, &|_| None);
                     for v in &b.vars {
                         acc.push_str(&binder_prefix(*kind, &lean_var(v), &ty));
                     }
                 }
-                acc.push_str(&render(body, lean_name));
+                acc.push_str(&render_node(body, lean_name, pin));
                 acc
             }
         }
         Expr::Recursor(scrut, cases) => {
-            let scrut = fmt_arg(scrut, lean_name);
+            let scrut = fmt_arg(scrut, lean_name, pin);
             let mut out = format!("match {scrut} with");
             for (p, body) in cases {
                 let pat = p.binders.join(" ");
                 if pat.is_empty() {
-                    out.push_str(&format!(" | _ => {}", fmt_arg(body, lean_name)));
+                    out.push_str(&format!(" | _ => {}", fmt_arg(body, lean_name, pin)));
                 } else {
-                    out.push_str(&format!(" | {pat} => {}", fmt_arg(body, lean_name)));
+                    out.push_str(&format!(" | {pat} => {}", fmt_arg(body, lean_name, pin)));
                 }
             }
             format!("{out} end")
@@ -107,7 +180,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
                 .iter()
                 .map(|r| {
                     r.iter()
-                        .map(|c| render(c, lean_name))
+                        .map(|c| render_node(c, lean_name, pin))
                         .collect::<Vec<_>>()
                         .join(", ")
                 })
@@ -123,7 +196,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
             // (\mathbb{N}, 0, +1, \le)` and T.BT.1.4's pair applications.
             let inner = els
                 .iter()
-                .map(|e| fmt_arg(e, lean_name))
+                .map(|e| fmt_arg(e, lean_name, pin))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({inner})")
@@ -131,7 +204,7 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
         Expr::Set(els) => {
             let inner = els
                 .iter()
-                .map(|e| fmt_arg(e, lean_name))
+                .map(|e| fmt_arg(e, lean_name, pin))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{{{inner}}}")
@@ -151,8 +224,29 @@ fn binder_prefix(kind: BinderKind, name: &str, ty: &str) -> String {
     }
 }
 
-fn fmt_arg(e: &Expr, lean_name: &impl Fn(u32) -> String) -> String {
-    let s = render_node(e, lean_name);
+/// Does this expression contain a tuple literal at any depth?
+///
+/// A tuple is `Expr::Vector` and renders as a Lean `(a, b)`, whose type is a
+/// `Prod` at `Sort 1` — not a `Prop`. A ground field whose carrier is pinned to
+/// `Prop` cannot take such a group as a value argument, so the renderer asks this
+/// before pinning an application head.
+fn contains_vector(e: &Expr) -> bool {
+    match e {
+        Expr::Vector(_) => true,
+        Expr::Apply(_, args) | Expr::Bracket(_, args) | Expr::Set(args) => {
+            args.iter().any(contains_vector)
+        }
+        Expr::Binder(_, _, body) => contains_vector(body),
+        Expr::Recursor(scrut, arms) => {
+            contains_vector(scrut) || arms.iter().any(|(_, b)| contains_vector(b))
+        }
+        Expr::Matrix(rows) => rows.iter().flatten().any(contains_vector),
+        Expr::Sym(_) | Expr::Var(_) => false,
+    }
+}
+
+fn fmt_arg(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> String {
+    let s = render_node(e, lean_name, pin);
     if is_composite(e) {
         format!("({s})")
     } else {
@@ -175,9 +269,16 @@ fn is_composite(e: &Expr) -> bool {
 fn is_arrow_name(name: &str) -> bool {
     matches!(name, "to" | "rightarrow" | "longrightarrow" | "arrow")
 }
-fn render_atomic(ac: &AtomicComposite, lean_name: &impl Fn(u32) -> String) -> String {
-    let base = lean_name(ac.primary);
+fn render_atomic(ac: &AtomicComposite, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> String {
     let mods = render_mods(&ac.mods, lean_name);
+    if mods.is_empty() {
+        // A bare glyph with no modifiers IS a complete term here, so this is the
+        // one place the pin applies.
+        if let Some(ascribed) = pin(ac.primary) {
+            return ascribed;
+        }
+    }
+    let base = lean_name(ac.primary);
     if mods.is_empty() {
         base
     } else {
@@ -189,7 +290,7 @@ fn render_mods(m: &Mods, lean_name: &impl Fn(u32) -> String) -> String {
     let parts: Vec<String> = [&m.l_sup, &m.r_sup, &m.l_sub, &m.r_sub]
         .into_iter()
         .flatten()
-        .map(|ac| render_atomic(ac, lean_name))
+        .map(|ac| render_atomic(ac, lean_name, &|_| None))
         .collect();
     parts.join(" ")
 }

@@ -6,4 +6,5 @@ pub mod render;
 pub mod target;
 
 pub use render::render;
+pub use render::render_pinned;
 pub use target::LeanTarget;

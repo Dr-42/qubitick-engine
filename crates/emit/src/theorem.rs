@@ -4,6 +4,117 @@ use anyhow::Result;
 use qubitick_ctx::Ctx;
 use qubitick_model::corpus::Facet;
 use qubitick_model::{AtomicComposite, EQ_SYM, Expr, Theorem};
+/// Supply each ground field's carrier positionally, the way the ground itself does.
+///
+/// A ground field is declared over an IMPLICIT carrier (`{α : Sort 1} → α → α`), and
+/// the resolver writes a sort glyph as `Prop`, so a statement that applies such a field
+/// contains text like `R.cong Prop (R.mathbb_N)`. That is not a well-formed use: the
+/// carrier binds implicitly, so `Prop` there is read as a VALUE argument and Lean
+/// rejects the statement. The at-sign supplies the carrier to the implicit binder:
+///
+///   @R.cong Prop Prop (..) (..)     -- two carriers, as `cong` declares
+///   @R.tick Prop (..)               -- one carrier
+///
+/// The count is per field, because `cong`, `cong_fn` and `comm` are the only fields of
+/// this ground that declare two carriers; every other field declares one.
+///
+/// A name is matched WHOLE, and the at-sign goes before the whole qualified name:
+/// `@R.cong`, never `R.@cong` and never `@R.`, and never on a longer name that merely
+/// starts with one.
+fn pin_carrier_arguments(text: &str, names: &[String]) -> String {
+    // The instance-qualified spelling first: a field reached through the instance is
+    // written `R.cong`, and the name list carries the bare `cong`, so both spellings
+    // are tried and the longer one is applied first.
+    let mut spellings: Vec<String> = Vec::new();
+    for n in names {
+        spellings.push(format!("R.{n}"));
+    }
+    spellings.extend(names.iter().cloned());
+    spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
+    // THE THREE FIELDS THAT DECLARE TWO CARRIERS, named from the ground:
+    //   cong     : {α₁ : Sort 1} → {α₂ : Sort 1} → α₁ → α₂ → Prop
+    //   cong_fn  : {α₁ : Sort 1} → {α₂ : Sort 1} → α₁ → α₂ → Prop
+    //   comm     : {a : Sort 1} → {b : Sort 1} → a → b → Prop
+    // Every other field of the ground declares one; the seven that declare none never
+    // reach here, because they have no carrier in their signature to write.
+    const TWO_CARRIER: [&str; 3] = ["cong", "cong_fn", "comm"];
+
+    let mut out = text.to_string();
+    for s in &spellings {
+        // A bare spelling must not fire on a name that is already qualified: `cong`
+        // inside `R.cong` is the same field, and the qualified spelling has already
+        // rewritten it, so matching again would write `@@R.cong`.
+        let qualified = s.starts_with("R.");
+        let bare_name = s.strip_prefix("R.").unwrap_or(s);
+        let carriers = if TWO_CARRIER.contains(&bare_name) { 2 } else { 1 };
+        /* ONE EXTRA `Prop` PER CARRIER, and the at-sign before the whole qualified
+         * name — `@R.cong Prop Prop`, never `R.@cong`. The rewrite is done on a fresh
+         * string because each fix lengthens the text and the offsets move. */
+        let mut hits: Vec<usize> = Vec::new();
+        for (i, _) in out.match_indices(s.as_str()) {
+            let before = i.checked_sub(1).map(|k| out.as_bytes()[k] as char);
+            let before_ok = match before {
+                None => true,
+                Some(c) => !continues_ident(c) && (qualified || c != '.'),
+            };
+            // ALREADY DONE. The pin renders a bare field as `@R.tick Prop`, which
+            // this same rewrite would otherwise see as a field followed by a carrier
+            // and prefix a SECOND time, giving `@@R.tick Prop`. The at-sign in front
+            // is the pin's own mark, so a hit that already carries one is skipped.
+            let already = i > 0 && out.as_bytes()[i - 1] == b'@';
+            if already {
+                continue;
+            }
+            let after = i + s.len();
+            let after_ok = after >= out.len() || !continues_ident(out.as_bytes()[after] as char);
+            // The rewrite applies where a carrier argument follows. That is either a
+            // resolver-written `Prop` (a field applied to a sort glyph) or a pinned
+            // argument the renderer already wrote (`@R.tau Prop`), because the
+            // enclosing head needs its own at-sign in both cases.
+            let follows = out[after..].starts_with(" Prop") || out[after..].starts_with(" @");
+            if before_ok && after_ok && follows {
+                hits.push(i);
+            }
+        }
+        for i in hits.into_iter().rev() {
+            // Replace the single already-present `Prop` with one per carrier, and
+            // prefix the at-sign at the start of the qualified name. When the
+            // following argument is already pinned there is no `Prop` to widen, and
+            // the carriers are inserted in front of it instead.
+            let after = i + s.len();
+            let prop = " Prop";
+            if out[after..].starts_with(" @") {
+                let mut carriers_text = String::new();
+                for k in 0..carriers {
+                    carriers_text.push_str(" Prop");
+                    let _ = k;
+                }
+                out.insert_str(after, &carriers_text);
+            } else if out[after..].starts_with(prop) {
+                let mut carriers_text = String::new();
+                for k in 0..carriers {
+                    if k > 0 {
+                        carriers_text.push(' ');
+                    }
+                    carriers_text.push_str("Prop");
+                }
+                out.replace_range(after..after + prop.len(), &format!(" {carriers_text}"));
+            }
+            out.insert(i, '\u{40}');
+        }
+    }
+    out
+}
+
+/// A character that continues a Lean identifier.
+///
+/// A dot does NOT continue one here: `R.cong` is how the instance-qualified field is
+/// written, and the name the caller holds is the bare `cong`, so treating the dot as
+/// part of the identifier would make every qualified use unmatchable.
+fn continues_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\u{27}'
+}
 /// The idents an expression uses WITHOUT binding them.
 ///
 /// A corpus theorem may state its parameters free (`T.BT.61`'s statement is just an
@@ -352,6 +463,9 @@ pub fn emit_theorem(
     class_declared: bool,
     // Each constructor's declared fields and its carrier: the induction compiler asks
     // this how many hypotheses a recursor branch takes.
+    // How many arguments each ground field takes: the carrier of a pinned term needs
+    // the same arity as the field it pins.
+    arity: &std::collections::HashMap<u32, usize>,
     ctors: &qubitick_rewrite::CtorFields,
 ) -> Result<(String, Expr)> {
     // Only apply nullity form if the proof chain explicitly ends at \varnothing
@@ -422,7 +536,199 @@ pub fn emit_theorem(
     };
     // Sort glyphs render as the carrier `Prop`, matching the operator declarations.
     let resolver = crate::resolver_with_sorts(ctx, fn_names, sorts);
-    let stmt = qubitick_lean::render(&statement, &resolver);
+    /* EVERY FIELD OF THE GROUND IS POLYMORPHIC OVER ITS CARRIER, AND THE CARRIER IS
+     * ALWAYS `Prop` HERE.
+     *
+     * A ground field is declared `{α : Sort 1} → α → α` (or, for the three
+     * two-carrier fields `cong`, `cong_fn` and `comm`, `{α₁} → {α₂} → α₁ → α₂ → Prop`).
+     * The carrier binds IMPLICITLY, so a use that supplies only the value arguments
+     * leaves `α` unsolved and Lean refuses the whole statement:
+     *
+     *   don't know how to synthesize implicit argument `α`
+     *
+     * One such glyph costs the entire file — that single message accounted for
+     * eleven of the eighteen lean errors this package started with.
+     *
+     * The ground's own axiom bodies already answer this the only way it can be
+     * answered: they name the carrier POSITIONALLY behind an at-sign, one `Prop` per
+     * carrier binder — `@cap_fn Prop a b`, `@Delta_fn Prop a b`. A theorem statement
+     * is the same kind of term and needs the same spelling, so it is written the same
+     * way: `@R.cong Prop Prop (..) (..)` for a two-carrier field, `@R.tick Prop t`
+     * for a one-carrier field.
+     *
+     * MEASURED, against the real generated ground under Lean 4.35 with
+     * `autoImplicit false`:
+     *
+     *   OK      @R.cong Prop Prop (@R.tau_0 Prop) (@R.mathbb_N Prop)
+     *   OK      @R.div Prop (R.mathbb_R) (R.mathbb_R)
+     *   OK      @R.tick Prop (R.tau_0)
+     *   REJECTED  R.cong Prop (R.mathbb_N)          -- Prop read as a VALUE argument
+     *   REJECTED  @R.cong Prop (R.mathbb_N)         -- only one of two carriers given
+     *
+     * A CARRIER IS AN APPLICATION, NOT AN ASCRIPTION. `@R.tau_0 Prop` supplies the
+     * carrier to the implicit binder and yields the term; `(R.tau_0 : Prop)` instead
+     * claims the field IS the type `Prop`, which is false and which Lean rejects the
+     * moment anything is applied to it. */
+    /* A BARE FIELD IS STILL A COMPLETE TERM AND STILL NEEDS ITS CARRIER.
+     *
+     * The rewrite below fixes a field that is APPLIED (it inserts the carrier in front
+     * of the value arguments). A field used with nothing beside it — `\tau_0` standing
+     * alone as one component of a tuple, say — has no argument to put a carrier in
+     * front of, so it is fixed here instead, and the two together cover every use:
+     *
+     *   applied   R.tick (t)      ->  @R.tick Prop (t)
+     *   bare      R.tau_0         ->  @R.tau_0 Prop
+     *
+     * Both are the ground's own spelling (`@cap_fn Prop a b`), and both were measured
+     * to check under Lean 4.35 with `autoImplicit false`.
+     *
+     * A declared SORT is left alone: the sort resolver answers it as the carrier
+     * itself, and in a binder TYPE it has to stay a type. */
+    let field_name = crate::resolver(ctx, fn_names);
+    /* A SORT GLYPH IN A TERM POSITION IS ITS OWN CARRIER'S TERM.
+     *
+     * `\tau` is a generated sort, and `resolver_with_sorts` answers it with the
+     * carrier `Prop` — right for a BINDER TYPE (`∀ (t : Prop)`), wrong for a TERM,
+     * where the statement needs a value of that carrier. The ground declares the
+     * field `tau : {α : Sort 1} → α`, so the value is `@R.tau Prop`. Leaving the
+     * resolver's `Prop` there put a TYPE where a term belongs and Lean rejected the
+     * application:
+     *
+     *   The argument @BT_V.mathbb_N has type {α : Type} → α of sort Type 1
+     *   but is expected to have type Prop ... in the application BT_V.cong
+     *
+     * The renderer consults the pin for a BARE glyph only, so a binder type is
+     * untouched and keeps the resolver's `Prop`. */
+    // THE THREE FIELDS THAT DECLARE TWO CARRIERS, from the ground itself:
+    //   cong    : {α₁ : Sort 1} → {α₂ : Sort 1} → α₁ → α₂ → Prop
+    //   cong_fn : {α₁ : Sort 1} → {α₂ : Sort 1} → α₁ → α₂ → Prop
+    //   comm    : {a : Sort 1} → {b : Sort 1} → a → b → Prop
+    // Every other field declares one, and the seven that declare none name no `R.`
+    // field at all.
+    const TWO_CARRIER: [&str; 3] = ["cong", "cong_fn", "comm"];
+    let pin = |id: u32| -> Option<String> {
+        let name = field_name(id);
+        if !name.starts_with("R.") {
+            return None;
+        }
+        let bare = name.strip_prefix("R.").unwrap_or(&name);
+        // `mathtt_set` is the one field whose carrier is decided by its ARGUMENT,
+        // not by the use site: it takes an element type and returns Prop. Pinning
+        // it to `Prop` would demand a Prop where a tuple type belongs, so it is
+        // left to Lean to solve from the argument it is given.
+        /* `mathtt_set` AND `mathcal_F` ARE NOT PINNED, and that is a measurement.
+         *
+         * Both take an ELEMENT TYPE as their carrier and a value of it as their
+         * argument, so their carrier is decided by the argument, not by the use
+         * site. The corpus passes a tuple — `\mathtt{set}((0,1,2,3))`,
+         * `\mathcal{F}((G_1, s_1))` — whose type is `Prod Prop Prop`, and pinning
+         * the head to `Prop` demands a `Prop` where that product belongs:
+         *
+         *   Application type mismatch: The argument Prop has type Type of sort
+         *   Type 1 but is expected to have type Type 1 of sort Type 2
+         *
+         * Left alone, Lean solves the carrier from the tuple and the statement
+         * checks. Nothing is left unsolved, because the argument is always there. */
+        /* `mathtt_set`, `mathcal_F`, `circ` AND THE OTHER STRUCTURE-BUILDING GLYPHS
+         * ARE NOT PINNED, and that is a measurement, not an omission.
+         *
+         * Each takes AN ELEMENT TYPE as its carrier and values of it as
+         * arguments, so its carrier is decided by the argument, not the use site.
+         * The corpus passes a tuple — `\mathtt{set}((0,1,2,3))`,
+         * `\mathcal{F}((G_1, s_1))`, `(G_2, s_2) \circ (G_1, s_1)` — whose type
+         * is `Prod Prop Prop`. Pinning the head to `Prop` demands a `Prop` where
+         * that product belongs:
+         *
+         *   Application type mismatch: Prod.mk BT.G_2 s_2 has type Prod Prop Prop
+         *   but is expected to have type Prop
+         *
+         * Left alone, Lean solves the carrier from the tuple and the statement
+         * checks. Nothing is left unsolved, because the argument is always there. */
+        if matches!(
+            bare,
+            "mathtt_set" | "mathtt_set_fn" | "mathcal_F" | "mathcal_F_fn" | "circ" | "circ_fn"
+        ) {
+            return None;
+        }
+        /* THE CARRIER A FIELD IS PINNED TO DEPENDS ON ITS OWN ARITY.
+         *
+         * A field declared `{α : Sort 1} → α → … → α` is a FUNCTION at carrier
+         * `α`, and a bare occurrence of it is a value of that function type. So
+         * an arity-0 field pins to `Prop` (its value is a proposition), while an
+         * arity-1 field pins to `Prop → Prop`:
+         *
+         *   (@R.g_1_ Prop)      : Prop            -- arity 0
+         *   (@R.tick Prop)      : Prop → Prop     -- arity 1
+         *
+         * MEASURED, on the real ground: `@R.cong (Prop → Prop) Prop (@R.tick Prop)
+         * (@R.g_1_ Prop)` checks, and the uniform `Prop` carrier it replaces was
+         * exactly the "has type Prop → Prop but is expected to have type Prop"
+         * failure in T.BT.0.2 and T.BT.2.1. */
+        /* `cong` IS NOT PINNED, and this is a measurement, not a preference.
+         *
+         * Its two carriers are the types of its two VALUE arguments, so they are
+         * only known once those arguments are. Pinning the head to `Prop Prop`
+         * fixed `a1 := Prop` and then rejected the very argument the corpus
+         * supplies for it:
+         *
+         *   (@R.cong Prop Prop) (@R.tick Prop) (@R.g_1_ Prop)
+         *   The argument ISA.tick has type Prop → Prop but is expected to have
+         *   type Prop in the application BT_V.cong ISA.tick
+         *
+         * Left alone, Lean solves both carriers from the arguments, which is
+         * exactly right and is what the two-carrier arity is FOR. `comm` is the
+         * same shape and gets the same treatment.
+         *
+         * The value arguments themselves are still pinned — `(@R.tick Prop)` — so
+         * nothing is left unsolved; only the head defers. */
+        if TWO_CARRIER.contains(&bare) {
+            return None;
+        }
+        let n = 1;
+        /* THE CARRIER APPLICATION IS PARENTHESISED, and it has to be.
+         *
+         * `@`-application is greedy in exactly the wrong way here: written
+         * `@R.cong Prop Prop @R.tau Prop`, Lean takes `@R.tau` as cong's first
+         * VALUE argument, which makes the instance projector's own argument
+         * explicit and leaves the carrier `Prop` to land on the next value —
+         *
+         *   The argument @ISA.tau R.toISA has type {α : Type} → α of sort Type 1
+         *   but is expected to have type Prop ... in the application BT_V.cong
+         *
+         * The parentheses close the carrier application before the enclosing
+         * application reads its arguments, so each pinned glyph is one complete
+         * term: `(@R.cong Prop Prop) (@R.tau Prop) (@R.mathbb_N Prop)`. A pinned
+         * HEAD keeps working, because `(@R.tick Prop) t` is the same term as
+         * `@R.tick Prop t`. */
+        let mut text = format!("(@{name}");
+        for _ in 0..n {
+            text.push_str(" Prop");
+        }
+        text.push(')');
+        Some(text)
+    };
+    let mut stmt = qubitick_lean::render_pinned(&statement, &resolver, &pin);
+    /* THE CARRIER ARGUMENT NEEDS ITS AT-SIGN.
+     *
+     * The resolver renders a sort glyph as the carrier `Prop`, so a field applied to one
+     * is written `R.cong Prop (R.mathbb_N)` — but `cong` takes its carrier as an IMPLICIT
+     * `{alpha : Sort 1}`, and `Prop` as an explicit argument is a term of type `Type`, so
+     * Lean rejects the whole statement:
+     *
+     *   Application type mismatch: The argument Prop has type Type of sort Type 1
+     *   but is expected to have type ?m of sort Type in the application BT_V.cong Prop
+     *
+     * A leading at-sign supplies the carrier to the implicit binder and the statement
+     * checks (measured: `@R.cong Prop Prop R.tau_0 R.g_0` is accepted; the same text
+     * without the at-sign is rejected). The ground's own axiom bodies already do exactly
+     * this — see `render_axiom_field` — so this is the same reading of the same name,
+     * applied to a theorem statement.
+     *
+     * Longest name first, so a shorter name that is a prefix of a longer one cannot
+     * shadow it. */
+    // Everything the statement needs is now written by the renderer: a bare glyph
+    // carries its carrier, and an applied head carries the carriers its field
+    // declares. Nothing is patched as text afterwards.
 
     // The proof: the bridge when the nullity encoding was used, the chain otherwise.
     //

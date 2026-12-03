@@ -66,7 +66,7 @@ class CoeSort (α : Sort u) (β : Sort v) where
 -- Lean's `(a, b)` notation elaborates to `Prod.mk`; a ground without the
 -- pair cannot read any module that writes one (measured: T.BT.0.2's
 -- `(\tau, \tau_0, ^+, \le) \cong (\mathbb N, 0, +1, \le)`).
-inductive Prod (α : Sort u) (β : Sort v) : Sort (max (u + 1) (v + 1))
+inductive Prod (α : Sort u) (β : Sort v) : Sort (max 1 (max u v))
   | mk : α → β → Prod α β
 
 -- ─── root Eq: kernel-recognized equality — the nullity-equality machinery
