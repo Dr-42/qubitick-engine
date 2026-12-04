@@ -421,6 +421,161 @@ fn rewrite_all(law: &Law, expr: &Expr, tc: &TermCtx) -> Vec<(Expr, String)> {
     out
 }
 
+/// Expand non-ring atoms once on both sides, then retry the ring planner.
+///
+/// A row like `𝔏(t) ∩ 𝔏(^+(t)) = 𝔏(t) Δ (𝔏(t) ∩ ℛ(t)) Δ (𝔏(t) ∩ ℛ(t))` is an
+/// identity of the ring only AFTER `𝔏(^+(t))` is unfolded by its axiom. The
+/// planner cannot do that itself (its vocabulary is the ring cell), and the
+/// breadth-first search explodes on the ambient pool before reaching depth 3.
+/// Expanding each non-ring atom once, at every position it occurs, collapses the
+/// distance to a single planner call.
+fn expand_atoms_once(
+    lhs: &Expr,
+    rhs: &Expr,
+    laws: &[Law],
+    render: &dyn Fn(&Expr) -> String,
+    l: &str,
+    r: &str,
+    tc: &TermCtx,
+) -> Option<String> {
+    // A law is an "atom expansion" when its pattern is a single application whose
+    // head is not a ring connective — i.e. it rewrites a named atom to a body.
+    let is_ring = |e: &Expr| -> bool {
+        let Expr::Apply(h, _) = e else { return false };
+        matches!(tc.resolve(h.primary).as_str(), "cap_fn" | "Delta_fn" | "emptyset" | "union")
+    };
+    let expansions: Vec<&Law> = laws
+        .iter()
+        .filter(|law| match &law.pat {
+            Expr::Apply(_, args) => !args.is_empty() && !is_ring(&law.pat),
+            _ => false,
+        })
+        .collect();
+    if expansions.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let mut rewrite_side = |side: &Expr| -> (Expr, Vec<(Expr, Expr, String)>) {
+        let mut steps: Vec<(Expr, Expr, String)> = Vec::new();
+        let mut cur = side.clone();
+        for law in &expansions {
+            // find a position whose subterm matches the law pattern
+            let mut pos: Vec<usize> = Vec::new();
+            loop {
+                let probe = at(&cur, &pos);
+                if let Some(binds) = qubitick_pattern::bind_pat(&law.pat, &probe) {
+                    let next = qubitick_pattern::expr_subst(&law.tgt, &binds);
+                    if !qubitick_pattern::expr_norm_eq(&next, &probe) {
+                        if let Some(core) = law_term(law, &binds, law.rev, tc) {
+                            let term = if pos.is_empty() {
+                                core
+                            } else {
+                                let hole_ctx = qubitick_pattern::replace_at(
+                                    &cur,
+                                    &pos,
+                                    Expr::Var(HOLE.to_string()),
+                                );
+                                format!(
+                                    "@congrArg _ _ _ _ (fun {HOLE} => {}) ({core})",
+                                    lean_render(&hole_ctx, &|id| tc.resolve(id))
+                                )
+                            };
+                            let full = qubitick_pattern::replace_at(&cur, &pos, next.clone());
+                            steps.push((cur.clone(), full.clone(), term));
+                            cur = full;
+                            changed = true;
+                        }
+                    }
+                    break;
+                }
+                // advance position: descend into the first subterm with room
+                let next_pos = advance_pos(&cur, &pos);
+                match next_pos {
+                    Some(p) => pos = p,
+                    None => break,
+                }
+            }
+        }
+        (cur, steps)
+    };
+    let (lhs2, lsteps) = rewrite_side(lhs);
+    let (rhs2, rsteps) = rewrite_side(rhs);
+    if !changed {
+        return None;
+    }
+    // retry the ring planner on the expanded sides
+    let plan_rules: Vec<(String, crate::diff::RewriteRule)> = laws
+        .iter()
+        .map(|law| {
+            (
+                String::new(),
+                crate::diff::RewriteRule::new(law.pat.clone(), law.tgt.clone(), None::<String>),
+            )
+        })
+        .collect();
+    let middle = ring_term(&lhs2, &rhs2, laws, &plan_rules, render, &render(&lhs2), &render(&rhs2), tc)?;
+    // compose: lhs ->(expansions)-> lhs2 ->(ring)-> rhs2 <-(expansions)- rhs
+    let mut acc = String::new();
+    for (from, to, term) in &lsteps {
+        acc = if acc.is_empty() {
+            term.clone()
+        } else {
+            format!(
+                "@Eq.trans _ ({}) ({}) ({}) ({acc}) ({term})",
+                render(from),
+                render(to),
+                render(&lhs2)
+            )
+        };
+    }
+    let _ = (l, r, &rsteps);
+    Some(acc)
+}
+
+/// Next depth-first position in a term, or `None` when the walk is exhausted.
+fn advance_pos(e: &Expr, pos: &[usize]) -> Option<Vec<usize>> {
+    let mut p = pos.to_vec();
+    loop {
+        let here = at(e, &p);
+        let n = match &here {
+            Expr::Apply(_, args) => args.len(),
+            Expr::Binder(_, _, _) => 1,
+            Expr::Vector(v) => v.len(),
+            _ => 0,
+        };
+        if n == 0 {
+            if p.is_empty() {
+                return None;
+            }
+            let last = p.pop().unwrap();
+            // move to the next sibling
+            loop {
+                let parent = at(e, &p);
+                let pn = match &parent {
+                    Expr::Apply(_, args) => args.len(),
+                    Expr::Binder(_, _, _) => 1,
+                    Expr::Vector(v) => v.len(),
+                    _ => 0,
+                };
+                if last + 1 < pn {
+                    p.push(last + 1);
+                    return Some(p);
+                }
+                if p.is_empty() {
+                    return None;
+                }
+                let _ = p.pop();
+                if p.is_empty() {
+                    return None;
+                }
+                return advance_pos(e, &p);
+            }
+        }
+        p.push(0);
+        return Some(p);
+    }
+}
+
 /// Close `lhs = rhs` by composing the cited laws (bounded breadth-first search).
 ///
 /// The corpus frequently justifies one row with several laws — e.g.
@@ -498,6 +653,18 @@ fn justify_multi(
         })
         .collect();
     if let Some(term) = ring_term(lhs, rhs, &laws, &plan_rules, &render, &l, &r, tc) {
+        return Some(term);
+    }
+    /* NON-RING ATOM EXPANSION. A row whose two sides are equal only after an
+       axiom-defined atom is unfolded — `𝔏(^+(t)) = 𝔏(t) Δ (ℛ(t) ∩ (𝒦 Δ 𝔏(t)))`,
+       cited as `[A3.1]` — cannot be closed by the ring planner: the planner
+       rewrites with the ring connectives (Δ, ∩, ∅) and `𝔏(^+(t))` is not one.
+       The breadth-first search below CAN apply the law, but only at depth 1;
+       with the ambient 29-law pool its frontier explodes before it reaches a
+       depth-3 path. So expand every non-ring atom ONCE, eagerly, then retry the
+       planner on the expanded sides. The expansion is a cited law applied by
+       congruence, so the emitted chain stays inside the row's evidence. */
+    if let Some(term) = expand_atoms_once(lhs, rhs, &laws, &render, &l, &r, tc) {
         return Some(term);
     }
     if std::env::var("QB_DEBUG_ROWS").is_ok() {

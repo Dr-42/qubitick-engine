@@ -72,6 +72,26 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
                 // Equality is the target logic's built-in `=`/Eq, not a corpus
                 // symbol. Render it as a left-assoc infix operator.
                 return match args.as_slice() {
+                    // A CHAINED EQUATION `a = b = c` parses left-associatively, so
+                    // it arrives as `Eq (Eq a b) c`. Rendering that literally puts a
+                    // PROPOSITION where a term belongs — Lean accepts it only when
+                    // the whole statement happens to be Prop-sorted, and then the
+                    // axiom asserts `(a = b) = c`, which is not what the corpus
+                    // says and is not something any proof could ever establish.
+                    // The author means both equalities, so render the chain as
+                    // their conjunction. This is the ONLY reading under which the
+                    // statement is well-formed at every sort.
+                    [Expr::Apply(inner, iargs), r]
+                        if inner.primary == EQ_SYM && iargs.len() == 2 =>
+                    {
+                        format!(
+                            "And (Eq {} {}) (Eq {} {})",
+                            fmt_arg(&iargs[0], lean_name, pin),
+                            fmt_arg(&iargs[1], lean_name, pin),
+                            fmt_arg(&iargs[1], lean_name, pin),
+                            fmt_arg(r, lean_name, pin)
+                        )
+                    }
                     [l, r] => format!(
                         "Eq {} {}",
                         fmt_arg(l, lean_name, pin),
@@ -114,6 +134,12 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
              * list of field names: a name list would have to be re-measured every
              * time the corpus grouped one more thing. */
             let tuple_arg = args.iter().any(|a| contains_vector(a));
+            // The arrow test looks at the SYMBOL, not the rendered head: a ground
+            // field that takes a carrier renders as `implies Prop`, and the carried
+            // `Prop` must not survive into the infix form. The carrier is dropped
+            // because Lean `->` is not a field of any structure.
+            let head_sym = lean_name(head.primary); 
+            let head_sym = head_sym.strip_prefix("R.").unwrap_or(&head_sym).to_string();
             let head = match pin(head.primary) {
                 Some(prefixed)
                     if !tuple_arg
@@ -126,10 +152,22 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
                 }
                 _ => render_atomic(head, lean_name, &|_| None),
             };
-            if is_arrow_name(&head) && args.len() == 2 {
-                // Type arrow: render as Lean infix `->`, group composites.
-                let dom = fmt_arg(&args[0], lean_name, pin);
-                let cod = fmt_arg(&args[1], lean_name, pin);
+            // A ground field takes its carrier as an EXTRA leading argument, so a
+            // rendered `implies` application has three arguments (`implies Prop a b`)
+            // where the corpus glyph has two. Drop the carrier and print the infix
+            // arrow, which is the same statement and needs no field in scope.
+            let arrow_args: &[qubitick_model::Expr] = if is_arrow_name(&head_sym) {
+                match args.len() {
+                    2 => args.as_slice(),
+                    3 => &args[1..],
+                    _ => &[],
+                }
+            } else {
+                &[]
+            };
+            if arrow_args.len() == 2 {
+                let dom = fmt_arg(&arrow_args[0], lean_name, pin);
+                let cod = fmt_arg(&arrow_args[1], lean_name, pin);
                 format!("{dom} -> {cod}")
             } else {
                 let args = args
@@ -157,12 +195,24 @@ fn render_node(e: &Expr, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> St
             // Exists is not a binder in Lean: it is HL's `Exists` applied to a lambda
             // (Document 5 §7.1). Multiple binder groups nest the lambdas.
             BinderKind::Exists => {
-                let mut out = "Exists".to_string();
+                /* ONE `Exists` PER BOUND VARIABLE.
+                 *
+                 * `exists \rho_0 \rho_\pi : D_1(H), p(\rho_0) = 0 \wedge p(\rho_\pi) = 1`
+                 * binds TWO variables. Emitting one `Exists` around two lambdas gave
+                 *
+                 *   Exists (fun _rho_0 : Prop => (fun _rho__pi : Prop => body))
+                 *
+                 * whose argument has type `Prop → Prop` — `Exists` takes a
+                 * `Prop → Prop`, so Lean rejected the statement with `Type mismatch:
+                 * ... has type Prop → Prop but is expected to have type Prop`.
+                 * Nesting the quantifier is the only reading that types: each
+                 * variable gets its own `Exists (fun v : ty => ...)`. */
+                let mut out = String::new();
                 for b in binders {
                     for v in &b.vars {
                         // A binder TYPE is a type, never a pinned value.
                         let ty = binder_type(&b.ty, lean_name);
-                        out.push_str(&format!(" (fun {} : {ty} => ", lean_var(v)));
+                        out.push_str(&format!("Exists (fun {} : {ty} => ", lean_var(v)));
                     }
                 }
                 out.push_str(&render_node(body, lean_name, pin));
@@ -288,7 +338,16 @@ fn is_composite(e: &Expr) -> bool {
 
 /// Whether a rendered head name denotes the type arrow.
 fn is_arrow_name(name: &str) -> bool {
-    matches!(name, "to" | "rightarrow" | "longrightarrow" | "arrow")
+    // `implies` is here for the GROUND CLASS FIELDS: a corpus axiom may state a
+    // CONDITIONAL (`e != e_p \\implies e ∩ e_p = empty`, A.1), and a class field
+    // asserts that conditional itself. Rendering it as the corpus connective
+    // would emit a bare `implies` application with no such field in scope; a Lean
+    // `->` is the same statement and needs no name. The rewrite TABLE still sees
+    // the corpus glyph, because this only changes how a term prints.
+    matches!(
+        name,
+        "to" | "rightarrow" | "longrightarrow" | "arrow" | "implies"
+    )
 }
 fn render_atomic(ac: &AtomicComposite, lean_name: &impl Fn(u32) -> String, pin: Pin<'_>) -> String {
     let mods = render_mods(&ac.mods, lean_name);

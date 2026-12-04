@@ -182,6 +182,57 @@ pub fn emit_definition_in(
     }
 }
 
+/// Replace every occurrence of the glyph `sym` (as a bare `Sym`) with the
+/// variable `var`. Used when a `Sema:` spells one of its own parameters with a
+/// declared glyph: the glyph is the author's name for that parameter, so both
+/// the parameter list and the body must spell it the same way.
+fn subst_sym(e: &qubitick_model::Expr, sym: u32, var: &str) -> qubitick_model::Expr {
+    use qubitick_model::Expr;
+    match e {
+        Expr::Sym(ac)
+            if ac.primary == sym
+                && ac.mods.l_sup.is_none()
+                && ac.mods.r_sup.is_none()
+                && ac.mods.l_sub.is_none()
+                && ac.mods.r_sub.is_none() =>
+        {
+            Expr::var(var)
+        }
+        Expr::Sym(_) | Expr::Var(_) => e.clone(),
+        Expr::Apply(h, args) => Expr::Apply(
+            h.clone(),
+            args.iter().map(|a| subst_sym(a, sym, var)).collect(),
+        ),
+        Expr::Bracket(id, elems) => Expr::Bracket(
+            *id,
+            elems.iter().map(|a| subst_sym(a, sym, var)).collect(),
+        ),
+        Expr::Binder(k, bs, body) => Expr::Binder(
+            *k,
+            bs.iter()
+                .map(|b| qubitick_model::Binder {
+                    vars: b.vars.clone(),
+                    ty: subst_sym(&b.ty, sym, var),
+                })
+                .collect(),
+            Box::new(subst_sym(body, sym, var)),
+        ),
+        Expr::Recursor(scrut, arms) => Expr::Recursor(
+            Box::new(subst_sym(scrut, sym, var)),
+            arms.iter()
+                .map(|(p, b)| (p.clone(), subst_sym(b, sym, var)))
+                .collect(),
+        ),
+        Expr::Matrix(rows) => Expr::Matrix(
+            rows.iter()
+                .map(|r| r.iter().map(|c| subst_sym(c, sym, var)).collect())
+                .collect(),
+        ),
+        Expr::Vector(xs) => Expr::Vector(xs.iter().map(|c| subst_sym(c, sym, var)).collect()),
+        Expr::Set(xs) => Expr::Set(xs.iter().map(|c| subst_sym(c, sym, var)).collect()),
+    }
+}
+
 /// Whether `body` mentions `name` as a whole identifier.
 fn mentions_word(body: &str, name: &str) -> bool {
     body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\''))
@@ -541,7 +592,40 @@ pub(crate) fn macro_def_text(
         Expr::Apply(h, args) if is_def_top(h) && args.len() == 2 => {
             let mut vars = Vec::new();
             qubitick_pattern::expr_idents(&args[0], &mut vars);
-            (args[1].clone(), vars)
+            // A definiendum takes its arguments from the glyph line: `\Omega_N a`
+            // declares the frame at one argument. The `Sema:` that defines it may
+            // spell those same arguments with a DECLARED GLYPH (`\Omega_N(\beta)`,
+            // where `\beta` is its own `D.ATOM`). Such a glyph parses as a `Sym`,
+            // not a `Var`, so it contributes no ident and `params` comes out
+            // EMPTY — the frame then disagrees with the definition and the
+            // definition degrades to `axiom Omega_N : Prop -> Prop`, which is
+            // well-typed and says nothing. The glyph occupies the argument
+            // POSITION, so it is the author's name for that parameter: take its
+            // Lean spelling as the param instead of dropping it.
+            let mut definiens_src = args[1].clone();
+            if vars.is_empty()
+                && let Expr::Apply(_, largs) = &args[0]
+            {
+                for a in largs {
+                    if let Expr::Sym(sym) = a
+                        && ctx.by_id(sym.primary as i64).is_some()
+                    {
+                        // `resolver` answers a QUALIFIED Lean name (`R.beta`); a
+                        // binder needs a bare identifier, so strip the namespace
+                        // the same way `lean_var` sanitises a corpus spelling.
+                        let n = qubitick_lean::render::lean_var(&resolver(sym.primary));
+                        if !n.is_empty() && !n.chars().any(|c| c == '_' && n == "_") && !vars.contains(&n) {
+                            vars.push(n.clone());
+                            // The glyph stands for the parameter, so the body has
+                            // to SPELL it as that parameter: leaving `R.beta` in
+                            // the body would reference a ground field the def
+                            // does not take.
+                            definiens_src = subst_sym(&definiens_src, sym.primary, &n);
+                        }
+                    }
+                }
+            }
+            (definiens_src, vars)
         }
         _ => (e.clone(), Vec::new()),
     };

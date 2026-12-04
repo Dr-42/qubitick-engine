@@ -367,6 +367,90 @@ fn key_is_theorem(key: &CiteKey) -> bool {
     matches!(key, CiteKey::Theorem { .. })
 }
 
+/// The leaf equations a GROUND CLASS FIELD may carry, with any CONDITIONAL
+/// structure preserved.
+///
+/// This is `equation_leaves` for a different job. A rewrite ROW needs the bare
+/// equation it rewrites, so `equation_leaves` descends an implication to its
+/// consequent. A class FIELD is asserted UNCONDITIONALLY, so the same descent
+/// turns a conditional into a global law: A.1 writes
+/// `e != e_p \\implies e \\cap e_p = \\emptyset`, and emitting the consequent
+/// alone gave the ground `ax_9 : forall e e_p, e ∩ e_p = empty`. That field plus
+/// `ax_6 : a ∩ a = a` proves `\\\\mathcal{K} = \\emptyset` inside the generated
+/// `Qubitick.HL`, so the ground entails False and every theorem over it is
+/// vacuously true — measured, and the reason this function exists.
+///
+/// A disjunction is still skipped: `x = empty \\vee x = e` licenses neither side.
+fn field_leaves(
+    ctx: &qubitick_ctx::Ctx,
+    e: &qubitick_model::Expr,
+) -> Vec<qubitick_model::Expr> {
+    use qubitick_model::Expr as E;
+    match e {
+        E::Binder(_, binders, body) => {
+            let mut out = field_leaves(ctx, body);
+            for leaf in out.iter_mut() {
+                *leaf = E::Binder(
+                    qubitick_model::BinderKind::Forall,
+                    binders.clone(),
+                    Box::new(leaf.clone()),
+                );
+            }
+            out
+        }
+        // A CONDITIONAL IS A FIELD IN ITS OWN RIGHT. It must be recognised here,
+        // BEFORE the generic binary arm below descends into its two sides:
+        // `e != e_p \\implies e ∩ e_p = empty` has a consequent that is a law, and
+        // descending would carry the consequent alone (the antecedent-dropped
+        // injection) instead of the conditional the axiom actually states.
+        E::Apply(h, args) if h.primary == qubitick_model::EQ_SYM && args.len() == 2 => {
+            if matches!(args[0], E::Var(_)) { Vec::new() } else { vec![e.clone()] }
+        }
+        // An implication KEEPS ITS ANTECEDENT here: the field asserts the
+        // conditional itself, not its consequent alone.
+        E::Apply(h, args) if args.len() == 2 && is_implication(ctx, h.primary) => {
+            vec![e.clone()]
+        }
+        E::Apply(h, args) if args.len() == 2 && is_disjunction(ctx, h.primary) => Vec::new(),
+        E::Apply(_, args) if args.len() == 2 => {
+            let mut out = field_leaves(ctx, &args[0]);
+            out.extend(field_leaves(ctx, &args[1]));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The statement itself when it is a CONDITIONAL whose consequent is `leaf`.
+///
+/// A ground class field is asserted UNCONDITIONALLY, so a leaf reached by
+/// descending an implication must carry the implication with it. A.1 writes
+/// `e != e_p \\implies e \\cap e_p = \\emptyset`; emitting the consequent alone
+/// turned that into a global absorption law, and `ax_6 (e \\cap e = e)` plus it
+/// proves `\\\\mathcal{K} = \\emptyset` inside the generated `Qubitick.HL` — a
+/// ground that entails False makes every theorem over it vacuously true.
+fn as_conditional_consequent(
+    ctx: &qubitick_ctx::Ctx,
+    statement: &qubitick_model::Expr,
+    leaf: &qubitick_model::Expr,
+) -> Option<qubitick_model::Expr> {
+    use qubitick_model::Expr as E;
+    // Peel any binder groups, re-wrapping them around the conditional.
+    let (binders, body) = match statement {
+        E::Binder(_, binders, body) => (Some(binders.clone()), body.as_ref()),
+        other => (None, other),
+    };
+    let E::Apply(h, args) = body else { return None };
+    if args.len() != 2 || !is_implication(ctx, h.primary) || &args[1] != leaf {
+        return None;
+    }
+    let cond = body.clone();
+    Some(match binders {
+        Some(b) => E::Binder(qubitick_model::BinderKind::Forall, b, Box::new(cond)),
+        None => cond,
+    })
+}
+
 /// THE EQUATION LEAVES OF AN AXIOM STATEMENT THAT A CLASS FIELD MAY CARRY.
 ///
 /// Both sides of the ax-field contract use this exact enumeration: the ground
@@ -380,9 +464,26 @@ pub fn axiom_eq_leaves(
     statement: &qubitick_model::Expr,
 ) -> Vec<qubitick_model::Expr> {
     let mut out = Vec::new();
-    for leaf in equation_leaves(ctx, statement) {
-        if is_field_law(&leaf) && !field_has_odd_symbols(ctx, &leaf) {
+    for leaf in field_leaves(ctx, statement) {
+        // A CONDITIONAL LAW IS A FIELD IN ITS OWN RIGHT. The corpus states
+        // `e != e_p \\implies e ∩ e_p = empty` (A.1) and a class field must carry
+        // that whole conditional: recording only the consequent is the
+        // antecedent-dropped injection, and it strengthens the axiom into a
+        // falsehood (ax_9 alone proves `K = empty`, hence `False`).
+        // THE RING-CELL RULING, APPLIED. The ground's class body can only type
+        // the ring cell: `Δ`, `∩`, `∅`, `𝒦`, the carriers and the bound
+        // identifiers. Any other vocabulary in a field would apply a
+        // polymorphic stub operator whose carrier cannot be inferred inside the
+        // class body, and Lean answers `CoeFun`. `ring_cell_only` states that
+        // floor and this is its call site — without one it was a doc comment
+        // asserting a ruling nothing enforced.
+        if (is_field_law(&leaf) && !field_has_odd_symbols(ctx, &leaf)
+            || is_conditional_law(ctx, &leaf))
+            && ring_cell_only(ctx, &leaf)
+        {
             out.push(leaf);
+        } else if std::env::var("QB_DEBUG_ROWS").is_ok() {
+            eprintln!("  AXREJECT :: {}", qubitick_lean::render(&leaf, &|x| x.to_string()));
         }
     }
     out
@@ -530,14 +631,22 @@ pub fn ring_cell_only(ctx: &qubitick_ctx::Ctx, leaf: &qubitick_model::Expr) -> b
         if std::env::var("QB_DEBUG_ROWS").is_ok() {
             bad.push(format!("{id}={tex:?}"));
         }
-        let ok = matches!(
-            tex,
-            Some(
+        // The floor is the ground's OWN vocabulary: the ring cell (Δ, ∩, ∅,
+        // 𝒦 and the carriers) plus every glyph the corpus DECLARED, because a
+        // declared glyph is a stub field the prelude carries a field for. What
+        // is excluded is only vocabulary nobody declared — the `|𝔼|` /
+        // `⟨𝔼⟩_Δ` / `ℵ₀` / `\in` / `\setminus` shapes a class body cannot type.
+        // MEASURED: restricting this to the eight ring-cell literals alone dropped
+        // A.3's four 𝔏/tick/ℛ laws from the ground — the opposite of the ruling,
+        // because those ARE stub fields the prelude declares.
+        let ok = tex.is_some_and(|t| {
+            matches!(
+                t,
                 r"\Delta" | r"\cap" | r"\emptyset" | r"\varnothing" | r"\mathcal{K}"
                     | r"\mathbb{E}" | r"\mathfrak{E}" | r"\mathbb{E}_{<\omega}"
                     | r"\mathfrak{E}_{<\omega}"
-            )
-        );
+            ) || ctx.is_declared(t)
+        });
         if !ok {
             if std::env::var("QB_DEBUG_ROWS").is_ok() {
                 eprintln!("axleaf ring-fail texs {:?}", bad);
@@ -564,6 +673,66 @@ pub fn is_field_law(leaf: &qubitick_model::Expr) -> bool {
         return false; // set-builder / matrix machinery: no ground field can carry it yet
     }
     !qubitick_pattern::expr_norm_eq(&args[0], &args[1])
+}
+
+/// Whether a leaf is a CONDITIONAL LAW: an implication whose consequent is a
+/// field law.
+///
+/// A ground class field asserts its statement unconditionally, so
+/// `e != e_p \\implies e \\cap e_p = \\emptyset` (A.1) may be carried as a field,
+/// but `x = \\emptyset \\vee x = e` (the same axiom) may not: a disjunction of
+/// equations licenses neither side. The consequent is checked with the same
+/// filter the unconditional path uses, so a conditional over a claim
+/// (`P \\subseteq \\tau \\implies ...`) is still refused.
+fn is_conditional_law(
+    ctx: &qubitick_ctx::Ctx,
+    leaf: &qubitick_model::Expr,
+) -> bool {
+    use qubitick_model::Expr as E;
+    let (_vars, body) = strip_binders(leaf);
+    let E::Apply(h, args) = body else { return false };
+    if args.len() != 2 || !is_implication(ctx, h.primary) {
+        return false;
+    }
+    // The consequent may be a single law or a CONJUNCTION of laws: A.1 states
+    // `e != e_p \\implies e ∩ e_p = empty` as the last conjunct of a larger
+    // conjunction, and the parser associates that conjunction so the implication
+    // sits above one or more `∧` layers rather than above a lone equation.
+    let mut laws: Vec<&qubitick_model::Expr> = Vec::new();
+    collect_conjunct_laws(ctx, &args[1], &mut laws);
+    if laws.is_empty() {
+        return false;
+    }
+    // Every conjunct must be a law, so the conditional cannot smuggle a claim in
+    // beside its equations.
+    if !laws.iter().all(|l| is_field_law(l) && !field_has_odd_symbols(ctx, l)) {
+        return false;
+    }
+    true
+}
+
+/// Collect the equations that a conditional consequent asserts, flattening
+/// conjunctions. A non-conjunction is pushed as itself so the caller can test
+/// whether it is a law.
+fn collect_conjunct_laws<'a>(
+    ctx: &qubitick_ctx::Ctx,
+    e: &'a qubitick_model::Expr,
+    out: &mut Vec<&'a qubitick_model::Expr>,
+) {
+    use qubitick_model::Expr as E;
+    if let E::Apply(h, args) = e {
+        let is_conj = args.len() == 2
+            && ctx
+                .by_id(h.primary as i64)
+                .map(|r| r.tex == "\\wedge")
+                .unwrap_or(false);
+        if is_conj {
+            collect_conjunct_laws(ctx, &args[0], out);
+            collect_conjunct_laws(ctx, &args[1], out);
+            return;
+        }
+    }
+    out.push(e);
 }
 
 /// Whether an expression contains a set / bracket / matrix / vector literal — a

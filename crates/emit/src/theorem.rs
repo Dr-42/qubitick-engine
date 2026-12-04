@@ -534,6 +534,29 @@ pub fn emit_theorem(
             (unfold_relational(&statement, ctx, relational_iffs), None)
         }
     };
+    /* A STATEMENT THE PARSER KEPT AS TEXT IS NOT A PROPOSITION.
+     *
+     * When the corpus's statement cannot be read, the parser keeps the whole line as
+     * `Expr::Var(<source line>)` and the width check at `coverage.rs` reports it. The
+     * emitter must refuse it too: a `Var` at statement position renders as a binder
+     * `axiom Name : ∀ (mangled_line : Prop), …`, which is not a false statement about
+     * the corpus — it is `True` with extra steps, and it silently passes every gate.
+     * MEASURED before this guard: `T.BT.1.1`, `T.BT.2.2` and `T.BT.3.4` emitted
+     * exactly that shape, and all three compiled clean.
+     *
+     * So the statement is re-read strictly here. If it still will not parse, the
+     * reason is returned as the theorem's failure, which is what the build reports. */
+    if let Expr::Var(raw) = &theorem.statement
+        && (raw.contains(char::is_whitespace) || raw.contains('\\'))
+    {
+        // `coverage.rs` names the glyph; the shape alone is already fatal here.
+        let head: String = raw.trim().chars().take(60).collect();
+        anyhow::bail!(
+            "statement was kept as unparsed source text (starts `{head}`): a theorem \
+             whose statement is one opaque Var emits `axiom N : ∀ (_text : Prop), …`, \
+             which asserts nothing about the corpus and passes every gate"
+        );
+    }
     // Sort glyphs render as the carrier `Prop`, matching the operator declarations.
     let resolver = crate::resolver_with_sorts(ctx, fn_names, sorts);
     /* EVERY FIELD OF THE GROUND IS POLYMORPHIC OVER ITS CARRIER, AND THE CARRIER IS

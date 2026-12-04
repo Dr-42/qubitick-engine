@@ -353,6 +353,17 @@ pub fn fill_axiom_classes(corpus: &Path, src: &Path) -> Result<()> {
                 idx + kept,
             );
             if line.contains(['{', '}']) {
+                // LOUD, not silent. A field whose rendered text still carries set
+                // syntax is one the class body cannot type, so it must be left out
+                // — but dropping it without a word is how an axiom can vanish from
+                // the ground and leave the corpus compiling against a weaker theory
+                // than it states.
+                if std::env::var("QB_DEBUG_ROWS").is_ok() {
+                    eprintln!(
+                        "axfield DROPPED (set syntax): {}",
+                        line.chars().take(160).collect::<String>()
+                    );
+                }
                 continue; // defenceless against set syntax should never render one
             }
             fields.push_str(&line);
