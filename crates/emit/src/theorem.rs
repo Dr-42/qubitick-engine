@@ -466,6 +466,11 @@ pub fn emit_theorem(
     // How many arguments each ground field takes: the carrier of a pinned term needs
     // the same arity as the field it pins.
     arity: &std::collections::HashMap<u32, usize>,
+    // Whether the corpus's own ground gives a field an IMPLICIT carrier
+    // (`{α : Sort 1} → …`), keyed by the field's bare name. A corpus that states
+    // the signature itself (`Type: R.plus : \mathfrak{R} → \mathfrak{R}`) leaves
+    // the field with no carrier to supply, and pinning one is an extra argument.
+    implicit_carrier: &std::collections::HashMap<String, bool>,
     ctors: &qubitick_rewrite::CtorFields,
 ) -> Result<(String, Expr)> {
     // Only apply nullity form if the proof chain explicitly ends at \varnothing
@@ -705,6 +710,28 @@ pub fn emit_theorem(
          * The value arguments themselves are still pinned — `(@R.tick Prop)` — so
          * nothing is left unsolved; only the head defers. */
         if TWO_CARRIER.contains(&bare) {
+            return None;
+        }
+        /* WHETHER THE FIELD HAS A CARRIER AT ALL IS A FACT ABOUT ITS DECLARATION.
+         *
+         * Two ground shapes meet here. A corpus whose `Type:` names the field
+         * WITHOUT a signature (`Type: R.Delta`) leaves the project's ground to
+         * invent one, and bt_corpus's does: `{α : Sort 1} → α → α → α`, an
+         * IMPLICIT carrier that must be supplied positionally at every use. A
+         * corpus that states the signature itself (`Type: R.plus : \mathfrak{R}
+         * → \mathfrak{R} → \mathfrak{R}`) has none: the scaffolded class writes
+         * `plus : E → E → E` and `(@R.plus Prop)` is then an extra argument Lean
+         * rejects ("Application type mismatch: The argument").
+         *
+         * So ask the corpus: a glyph that declares its own arrow signature is not
+         * a scheme and gets nothing; a glyph the ground types gets the carriers.
+         * The value arguments still tell an ELEMENT (`unit : E`) from a function,
+         * which is why arity is read as well. */
+        let bare_name = name.trim_start_matches("R.");
+        if arity.get(&id).copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        if !implicit_carrier.get(bare_name).copied().unwrap_or(false) {
             return None;
         }
         let n = 1;
@@ -1084,6 +1111,7 @@ mod tests {
             &[],
             true,
             &Default::default(),
+            &std::collections::HashMap::new(),
             &Default::default(),
         )
         .unwrap();
@@ -1147,6 +1175,7 @@ mod tests {
             &[],
             false,
             &Default::default(),
+            &std::collections::HashMap::new(),
             &Default::default(),
         )
         .unwrap();
@@ -1195,6 +1224,7 @@ mod tests {
             &[],
             true,
             &Default::default(),
+            &std::collections::HashMap::new(),
             &Default::default(),
         )
         .unwrap();
@@ -1279,6 +1309,7 @@ mod tests {
             &[],
             false,
             &Default::default(),
+            &std::collections::HashMap::new(),
             &Default::default(),
         )
         .unwrap();

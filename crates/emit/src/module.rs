@@ -2616,6 +2616,27 @@ fn emit_lean_text_impl(
     opts: &Options,
 ) -> Result<String> {
     let target = LeanTarget::new(namespace);
+    /* WHICH FIELDS THE CORPUS'S GROUND TYPES WITH AN IMPLICIT CARRIER.
+     *
+     * `Type: R.Delta` (no signature) leaves the ground to invent one, and
+     * bt_corpus's ground declares `{α : Sort 1} → α → α → α` — an implicit
+     * carrier every use must supply positionally. `Type: R.plus : \mathfrak{R}
+     * → \mathfrak{R}` states the signature itself, and the scaffolded class
+     * writes exactly that (`plus : E → E → E`), so there is nothing implicit to
+     * supply. The corpus's own declaration is the difference, and a pin that
+     * ignores it writes an extra argument Lean rejects. */
+    let mut implicit_carrier: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    for n in nodes {
+        let Node::Definition(d) = n else { continue };
+        let Some(ground) = &d.d_block.ground_name else { continue };
+        let bare = ground.trim_start_matches("R.").to_string();
+        let explicit = d.d_block.sig.is_some();
+        implicit_carrier
+            .entry(bare)
+            .and_modify(|v| *v &= !explicit)
+            .or_insert(!explicit);
+    }
     // A glyph used BOTH bare and applied (e.g. `\mathfrak{L}` vs `\mathfrak{L}(t)`)
     // gets a deterministic lean-side split: the APPLIED use is encoded as
     // `{base}_fn : Prop → … → Prop` (the Ledger function), the bare use stays
@@ -2958,6 +2979,26 @@ let mut binder_prefix = String::new();
         // resolver: `resolver_with_sorts` answers a dotted sort glyph with `Prop`,
         // which would make the ascription `(Prop : Prop)`.
         let field_name = crate::resolver(ctx, &fn_names);
+        /* HOW MANY ARGUMENTS A GROUND FIELD TAKES — the fact the pin needs.
+         *
+         * The pin exists because a ground field is a POLYMORPHIC SCHEME
+         * (`{α : Sort 1} → α → α`): used as a complete term it leaves `α`
+         * unsolved, so the carrier is written positionally. A field that is an
+         * ELEMENT (`unit : E`, `varnothing : E`) has no such parameter and no
+         * carrier to supply; pinning it writes `(@R.unit Prop)`, which is an
+         * element applied to a type — Lean rejects it with "Function expected at
+         * ISA.unit / but this term has type". `symbol_declarations` already reads
+         * every glyph's arity from the corpus's own declarations, so ask it once
+         * rather than guessing from a name. */
+        let field_arity: std::collections::HashMap<String, usize> =
+            symbol_declarations(ctx, nodes, &[], &fn_names, &opts)
+                .arity
+                .into_iter()
+                .map(|(id, n)| {
+                    let lean = crate::resolver(ctx, &fn_names)(id);
+                    (lean.trim_start_matches("R.").to_string(), n)
+                })
+                .collect();
         let pin_resolver = crate::resolver_with_sorts(ctx, &fn_names, sorts);
         let pin = |id: u32| -> Option<String> {
             // A declared sort is answered by the resolver already; a binder type
@@ -2969,7 +3010,17 @@ let mut binder_prefix = String::new();
             // Only a ground FIELD needs the ascription: it is the polymorphic
             // scheme whose carrier is unsolved. A corpus-given definition has a
             // concrete signature and is left alone.
-            if name.starts_with("R.") {
+            if !name.starts_with("R.") {
+                return None;
+            }
+            /* AN ELEMENT IS NOT A SCHEME. `R.unit` and `R.varnothing` are
+             * declared `unit : E` — a VALUE, not a function — so there is no
+             * carrier to supply and `(@R.unit Prop)` applies an element to a
+             * type: Lean answers "Function expected at ISA.unit / but this term
+             * has type". The arity is the corpus's own, read from the `Type:`
+             * each D block states, never assumed. */
+            let field = name.trim_start_matches("R.");
+            if field_arity.get(field).copied().unwrap_or(0) > 0 {
                 Some(format!("({name} : Prop)"))
             } else {
                 None
@@ -3193,6 +3244,7 @@ let mut binder_prefix = String::new();
                         opts.ground_chain
                     },
                     &frame_arity,
+                    &implicit_carrier,
                     &ctor_fields,
                 )?;
                 // Re-register this theorem's rule with the statement it was EMITTED
