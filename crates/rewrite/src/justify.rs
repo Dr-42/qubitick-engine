@@ -146,7 +146,7 @@ pub fn justified_by_chain(
        one citation. The depth bound is per-LAW, not per-citation. */
     for _ in 0..cites.len() * 2 {
         let mut next: Vec<Expr> = Vec::new();
-        for state in &frontier {
+        'round: for state in &frontier {
             for law in &laws {
                 for (candidate, _) in try_rewrite(state, law) {
                     if qubitick_pattern::expr_norm_eq(&candidate, to) {
@@ -160,8 +160,15 @@ pub fn justified_by_chain(
                     }
                     seen.push(candidate.clone());
                     next.push(candidate);
+                    // THE CAP MUST BOUND THE ROUND, so it has to leave BOTH loops.
+                    // Breaking only the inner one made the cap inert: each of the
+                    // frontier's states started a fresh 64, and the round grew
+                    // multiplicatively. Measured on T.BT.0.1 row 4 before this fix:
+                    // frontier 1 -> 64 -> 612, seen 677, and the next round never
+                    // returned (28 laws x every position x a 677-entry quadratic
+                    // scan per candidate, on terms the expansion laws keep growing).
                     if next.len() >= FRONTIER_CAP {
-                        break;
+                        break 'round;
                     }
                 }
             }

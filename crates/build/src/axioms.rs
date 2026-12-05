@@ -323,6 +323,20 @@ pub(crate) fn node_visible(scope: &str, era: &str, strata: i64) -> bool {
 /// before cases existed.
 pub fn definition_cases(ctx: &Ctx, whole: qubitick_model::Expr) -> Vec<qubitick_model::Expr> {
     use qubitick_model::Expr;
+    // THE LINKING IFF IS NOT A SEPARATOR. A Sema may be written as a RELATIONAL
+    // definition ((a) c= (b) <-> a ^ b = a), and that whole shape is ONE definition
+    // of the relation: the iff is the declaration format's own token, not a
+    // conjunction of two laws. Splitting it yields the halves `a c= b` and
+    // `a ^ b = a`, and the second is a bad rewrite (see the retain below).
+    if let Expr::Apply(h, args) = &whole {
+        if args.len() == 2
+            && ctx
+                .by_id(i64::from(h.primary))
+                .is_some_and(|r| qubitick_model::format::is_iff(&r.tex))
+        {
+            return vec![whole];
+        }
+    }
     fn split(ctx: &Ctx, e: &Expr, out: &mut Vec<Expr>) {
         match e {
             Expr::Apply(h, args)
@@ -341,6 +355,19 @@ pub fn definition_cases(ctx: &Ctx, whole: qubitick_model::Expr) -> Vec<qubitick_
     let mut parts: Vec<Expr> = Vec::new();
     split(ctx, &whole, &mut parts);
     if parts.len() <= 1 {
+        return vec![whole];
+    }
+    // Every case must be an EQUATION to become a rewrite. A connective other than a
+    // conjunction can separate a Sema written as cases, but a non-equation half is
+    // the declaration's own shape (a relation, an implication) and licensing a
+    // rewrite from it is unsound: the right half of `(a) c= (b) <-> a ^ b = a`
+    // registered `a ^ b -> a`, which is false for the ring and which the row search
+    // applied forever (measured: 360 definitions finish in 9 s; adding D.BT.0.4 and
+    // its linking iff hangs past 40 s). Drop such halves rather than license them.
+    parts.retain(|p| {
+        matches!(p, Expr::Apply(h, a) if h.primary == qubitick_model::EQ_SYM && a.len() == 2)
+    });
+    if parts.is_empty() {
         return vec![whole];
     }
     parts

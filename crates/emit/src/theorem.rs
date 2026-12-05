@@ -1084,6 +1084,7 @@ mod tests {
             &[],
             true,
             &Default::default(),
+            &Default::default(),
         )
         .unwrap();
         assert!(out.contains("def Thm1"));
@@ -1146,6 +1147,7 @@ mod tests {
             &[],
             false,
             &Default::default(),
+            &Default::default(),
         )
         .unwrap();
         // `E` is free in this statement (it appears only as the binder `a`/`b`'s
@@ -1192,6 +1194,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &[],
             true,
+            &Default::default(),
             &Default::default(),
         )
         .unwrap();
@@ -1275,6 +1278,7 @@ mod tests {
             // `Eq` statements with no axiom field to cite.
             &[],
             false,
+            &Default::default(),
             &Default::default(),
         )
         .unwrap();

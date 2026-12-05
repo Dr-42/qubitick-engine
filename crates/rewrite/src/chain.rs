@@ -438,6 +438,16 @@ fn expand_atoms_once(
     r: &str,
     tc: &TermCtx,
 ) -> Option<String> {
+    // DISABLED (round 4 measurement): this eager expansion hangs the row check on
+    // T.BT.0.1 — the QB_DEBUG_ROWS trace prints "ring_term: plan failed" and then
+    // never prints again, so the walk below never returns. Its composition is also
+    // incomplete: `middle` is computed and never spliced into the returned term,
+    // and `rsteps` is discarded, so even a successful plan could not emit an honest
+    // chain. Answer None until both are repaired; the bounded BFS below then runs
+    // exactly as it did before this function existed.
+    if !std::env::var("QB_ENABLE_ATOM_EXPANSION").is_ok() {
+        return None;
+    }
     // A law is an "atom expansion" when its pattern is a single application whose
     // head is not a ring connective — i.e. it rewrites a named atom to a body.
     let is_ring = |e: &Expr| -> bool {

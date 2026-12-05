@@ -721,11 +721,23 @@ fn collect_conjunct_laws<'a>(
 ) {
     use qubitick_model::Expr as E;
     if let E::Apply(h, args) = e {
+        // THE SEPARATOR IS THE CORPUS'S, NOT THE ENGINE'S. `collect_conjunct_laws`
+        // splits a law into its conjunction halves, so what counts as the
+        // conjunction is a fact about the CORPUS (a glyph declared with the
+        // `Connective` facet) — the engine's own alphabet knows only `=`, the iff,
+        // the arrows and the binders (qubitick_model::format), and naming a
+        // corpus glyph in production code made the engine assert a meaning no
+        // declaration gave (no_glyph_names enforces exactly that).
         let is_conj = args.len() == 2
             && ctx
                 .by_id(h.primary as i64)
-                .map(|r| r.tex == "\\wedge")
-                .unwrap_or(false);
+                .is_some_and(|r| {
+                    // The linking iff is the declaration format's own token, and
+                    // `iff` is a conjunct's shape only when the corpus declared
+                    // it as one — never the format's linker.
+                    ctx.has_facet(&r.tex, qubitick_model::corpus::Facet::Connective)
+                        && !qubitick_model::format::is_iff(&r.tex)
+                });
         if is_conj {
             collect_conjunct_laws(ctx, &args[0], out);
             collect_conjunct_laws(ctx, &args[1], out);
